@@ -339,3 +339,31 @@ def test_fetch_many_falls_back_after_failure():
         res = web.fetch_many(urls, limit=2)
     ok_urls = [u for u, txt, err in res if err is None and txt]
     assert ok_urls == ["https://ok1.test", "https://ok2.test"]
+
+
+def test_compress_text_strips_noise_and_ranks_by_query():
+    raw = (
+        "# ESP32\n\n"
+        "Accept cookies to continue reading this site.\n\n"
+        "## History\n"
+        "The chip was announced in 2016 and gained popularity among hobbyists.\n\n"
+        "## CPU Speed\n"
+        "ESP32 runs at up to 240 MHz dual-core Xtensa LX6 clock frequency[1][edit].\n\n"
+        "## Pinout\n"
+        "GPIO pins support SPI, I2C, UART, ADC, DAC, and PWM functions across the board.\n\n"
+        "## References\n"
+        "https://example.com/ref1\n"
+    )
+    out = web.compress_text(raw, query="esp32 kaç mhz overclock", max_chars=260)
+    assert len(out) <= 260
+    assert "240 MHz" in out
+    assert "[1]" not in out and "[edit]" not in out
+    assert "Accept cookies" not in out
+    assert "ref1" not in out
+
+
+def test_compress_text_deduplicates_lines():
+    raw = "Repeated menu item here\nRepeated menu item here\nActual useful ESP32 240 MHz detail here.\n"
+    out = web.compress_text(raw, query="esp32 240 mhz", max_chars=200)
+    assert out.count("Repeated menu item here") <= 1
+    assert "240 MHz" in out

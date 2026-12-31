@@ -7,7 +7,7 @@ from collections import OrderedDict
 from urllib.parse import urljoin, urlsplit
 
 MAX_BYTES, MAX_REDIRECTS, CACHE_TTL, CACHE_MAX = 1_500_000, 5, 300, 64
-UA = "kalfa/0.4.2 (https://github.com/mert138/kalfa)"
+UA = "kalfa/0.5.0 (https://github.com/mert138/kalfa)"
 DEFAULT_HEADERS = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
@@ -17,6 +17,27 @@ ALLOWED_TYPES = ("text", "json", "xml", "xhtml", "markdown", "javascript", "yaml
 _WS_RE = re.compile(r"[ \t\r\f\v]+")
 _CT_CHARSET_RE = re.compile(r"charset=([^\s;\"']+)", re.I)
 _META_CHARSET_RE = re.compile(r"<meta[^>]+charset=[\"']?([^\s\"'/>]+)", re.I)
+_CITE_RE = re.compile(r"\[(?:\d+|edit|değiştir|kaynak belirtilmeli|citation needed|note \d+)\]", re.I)
+_WORD_RE = re.compile(r"[a-zçğıöşü0-9]{2,}", re.I)
+_NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:mhz|ghz|khz|kb|mb|gb|tb|w|v|ma|a|ms|s|nm|°c|%|x)?\b", re.I)
+_CUT_HEADINGS = frozenset((
+    "references", "external links", "see also", "further reading", "notes", "bibliography",
+    "kaynakça", "kaynaklar", "dış bağlantılar", "ayrıca bakınız", "ilgili konular", "notlar",
+    "comments", "related posts", "related articles", "benzer yazılar", "yorumlar",
+))
+_JUNK_SUBSTRS = (
+    "accept cookies", "cookie policy", "privacy policy", "all rights reserved",
+    "enable javascript", "sign in to", "subscribe to", "jump to content",
+    "toggle the table of contents", "çerezleri kabul", "gizlilik politikası",
+    "tüm hakları saklıdır", "içeriğe atla", "abone ol", "giriş yap",
+)
+_STOP_WORDS = frozenset((
+    "ve", "ile", "bir", "bu", "şu", "için", "gibi", "daha", "çok", "kadar", "olan",
+    "mi", "mı", "mu", "mü", "ne", "nasıl", "neden", "kaç", "hangi", "kim", "var", "yok",
+    "de", "da", "ki", "ya", "ama", "veya", "the", "and", "for", "with", "from", "that",
+    "this", "are", "was", "were", "have", "has", "how", "what", "when", "where", "which",
+    "who", "can", "into", "about", "your", "you", "will", "not", "but", "all", "its",
+))
 _CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 _CLIENT = None
 
@@ -95,7 +116,7 @@ def html_to_text(html):
     from html.parser import HTMLParser
 
     class _P(HTMLParser):
-        SKIP = frozenset(("script", "style", "noscript", "svg", "nav", "footer", "header", "form", "aside", "iframe"))
+        SKIP = frozenset(("script", "style", "noscript", "svg", "nav", "footer", "header", "form", "aside", "iframe", "button"))
         BLOCKS = frozenset(("p", "div", "section", "article", "br", "tr", "pre", "blockquote"))
         HEADINGS = {"h1": "# ", "h2": "## ", "h3": "### ", "h4": "#### "}
 
@@ -202,29 +223,142 @@ def web_fetch(url, use_cache=True):
     raise ValueError("Çok fazla yönlendirme.")
 
 
-def fetch_many(urls, limit=3, per_page_chars=4500):
-    """Birden fazla URL'yi paralel okuyup `limit` adet başarılı sayfa döndürür (403/hata olursa sıradakini dener)."""
+def _extract_keywords(query):
+    if not query:
+        return ()
+    raw = [w.lower() for w in _WORD_RE.findall(query)]
+    return tuple(dict.fromkeys(w for w in raw if w not in _STOP_WORDS))
+
+
+def _clean_text_lines(text):
+    seen, out = set(), []
+    for raw in text.splitlines():
+        line = _WS_RE.sub(" ", _CITE_RE.sub("", raw)).strip()
+        if not line:
+            if out and out[-1]:
+                out.append("")
+            continue
+        low = line.lower()
+        if line.startswith("#"):
+            heading = low.lstrip("# ").strip()
+            if heading in _CUT_HEADINGS:
+                break
+        if any(j in low for j in _JUNK_SUBSTRS):
+            continue
+        if len(line) < 4 and not any(ch.isalnum() for ch in line):
+            continue
+        if low in seen and not line.startswith("#"):
+            continue
+        seen.add(low)
+        out.append(line)
+    return out
+
+
+def compress_text(text, query="", max_chars=1100):
+    """Web sayfası metnini gürültüden arındırıp sorguya en ilgili bölümlere sıkıştırır."""
+    if not text:
+        return ""
+    lines = _clean_text_lines(text)
+    if not lines:
+        return ""
+    # Kısa parçalara (başlık + paragraf) böl
+    chunks, cur_head, buf = [], "", []
+
+    def _flush():
+        if not buf:
+            return
+        body = " ".join(buf).strip()
+        if len(body) >= 20:
+            chunks.append((cur_head, body))
+        buf.clear()
+
+    for ln in lines:
+        if not ln:
+            _flush()
+        elif ln.startswith("#"):
+            _flush()
+            cur_head = ln.lstrip("# ").strip()[:80]
+        else:
+            if buf and sum(len(x) for x in buf) + len(ln) > 360:
+                _flush()
+            buf.append(ln)
+    _flush()
+
+    if not chunks:
+        return "\n".join(lines)[:max_chars].strip()
+
+    keywords = _extract_keywords(query)
+    wants_num = bool(re.search(r"\b(kaç|ne kadar|max|min|hız|mhz|ghz|fiyat|sürüm|version|how|much|many|fast|speed)\b", query or "", re.I))
+
+    def _score(idx, head, body):
+        low = f"{head} {body}".lower()
+        s = 0.0
+        for kw in keywords:
+            cnt = low.count(kw)
+            if cnt:
+                s += 3.0 + min(cnt, 4) * 0.8
+                if kw in head.lower():
+                    s += 1.5
+        if keywords and wants_num:
+            s += min(len(_NUM_RE.findall(low)), 5) * 0.9
+        elif not keywords:
+            s += min(len(_NUM_RE.findall(low)), 3) * 0.3
+        if idx == 0:
+            s += 2.2  # giriş paragrafı bonusu
+        if body.count(" - ") >= 5 or body.count("|") >= 5:
+            s -= 1.2  # yoğun link/tablo listesi cezası
+        if len(body) < 45:
+            s -= 0.8
+        return s
+
+    scored = [(_score(i, h, b), i, h, b) for i, (h, b) in enumerate(chunks)]
+    # En yüksek puanlıları seç, orijinal okuma sırasında birleştir
+    picked, used, last_head = [], 0, ""
+    for _sc, idx, h, b in sorted(scored, key=lambda x: (-x[0], x[1])):
+        add = len(b) + (len(h) + 5 if h and h != last_head else 0) + 1
+        if picked and used + add > max_chars:
+            continue
+        if not picked and len(b) > max_chars:
+            b = b[:max_chars - 3].rsplit(" ", 1)[0] + "..."
+            add = len(b)
+        picked.append((idx, h, b))
+        used += add
+        if used >= max_chars - 60:
+            break
+
+    out, prev_h = [], ""
+    for _idx, h, b in sorted(picked, key=lambda x: x[0]):
+        if h and h != prev_h:
+            out.append(f"## {h}")
+            prev_h = h
+        out.append(b)
+    result = "\n".join(out).strip()
+    return result[:max_chars].strip()
+
+
+def fetch_many(urls, limit=3, per_page_chars=1100, query=""):
+    """Paralel okuyup `limit` adet başarılı, sıkıştırılmış sayfa döndürür (403/hata olursa sıradakini dener)."""
     candidates = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
     if not candidates or limit <= 0:
         return []
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    ok, failed = [], []
-    idx = 0
+    ok, failed, idx = [], [], 0
     with ThreadPoolExecutor(max_workers=min(4, max(1, limit))) as pool:
         while idx < len(candidates) and len(ok) < limit:
-            need = limit - len(ok)
-            batch = candidates[idx:idx + need]
+            batch = candidates[idx:idx + (limit - len(ok))]
             idx += len(batch)
             futs = {pool.submit(web_fetch, u): u for u in batch}
             batch_res = {}
             for f in as_completed(futs):
                 u = futs[f]
                 try:
-                    batch_res[u] = (f.result()[:per_page_chars], None)
+                    raw = f.result()
+                    comp = compress_text(raw, query=query, max_chars=per_page_chars) if per_page_chars else raw
+                    batch_res[u] = (comp, len(raw), None)
                 except Exception as e:
-                    batch_res[u] = ("", f"{type(e).__name__}: {e}")
+                    batch_res[u] = ("", 0, f"{type(e).__name__}: {e}")
             for u in batch:
-                txt, err = batch_res[u]
+                txt, _raw_len, err = batch_res[u]
                 if err is None and txt:
                     ok.append((u, txt, None))
                 else:

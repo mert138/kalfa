@@ -12,7 +12,7 @@ Harici arama API anahtarı **istemez**; her bilgisayarda (`pip install .`) çal�
 Araç kullanabilen (tool calling) bir model seç. Yerel modellerde context uzunluğunu en az `16000` yap.
 
 ## Öne Çıkan Özellikler
-- **API anahtarsız web araştırması**: `/arastir <konu>` arama yapar, en iyi 3 sayfayı paralel okur ve kaynaklı özet çıkarır.
+- **API anahtarsız, sıkıştırılmış web araştırması**: `/arastir <konu>` arama yapar, 3 başarılı sayfayı paralel okur, sorguya en ilgili bölümleri seçip gürültüyü atarak modele çok daha az token ile verir (oranı ekranda gösterir).
 - **Proje hafızası**: Proje kökündeki `KALFA.md` / `AGENTS.md` ve `~/.kalfa/KALFA.md` otomatik yüklenir (`/init` ile oluşturabilirsin).
 - **Akıllı kod araçları**: Satır numaralı `read_file` (`start`/`end`), `glob_files`, regex destekli `search` (`rg` varsa onu kullanır), yakın eşleşme ipuçlu `edit_file`, `git_status`, `git_diff`, `todo_write`.
 - **Context yönetimi**: Alt çubukta canlı token tahmini, otomatik eski çıktı kısaltma, `/compact` ile özetleme ve `/ctx <sayı>`.
