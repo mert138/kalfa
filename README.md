@@ -14,7 +14,8 @@ Araç kullanabilen (tool calling) bir model seç. Yerel modellerde context uzunl
 ## Öne Çıkan Özellikler
 - **API anahtarsız, sıkıştırılmış web araştırması**: `/arastir <konu>` arama yapar, 3 başarılı sayfayı paralel okur, sorguya en ilgili bölümleri seçip gürültüyü atarak modele çok daha az token ile verir (oranı ekranda gösterir).
 - **Proje hafızası**: Proje kökündeki `KALFA.md` / `AGENTS.md` ve `~/.kalfa/KALFA.md` otomatik yüklenir (`/init` ile oluşturabilirsin).
-- **Akıllı kod araçları**: Satır numaralı `read_file` (`start`/`end`), `glob_files`, regex destekli `search` (`rg` varsa onu kullanır), yakın eşleşme ipuçlu `edit_file`, `git_status`, `git_diff`, `todo_write`.
+- **Akıllı kod araçları**: `outline_file` (Python `ast` + regex iskelet), satır numaralı `read_file` (`start`/`end`), `glob_files`, dizin/dosya gruplamalı `list_files` ve `search` (`rg` varsa onu kullanır), yakın eşleşme ipuçlu `edit_file`, `git_status`, `git_diff`, `todo_write`.
+- **Ultra hızlı çalışma**: Tembel (lazy) importlar, keep-alive HTTP havuzu, paralel salt-okunur araç çalıştırma, `compress_shell_output` (test/build hata sıkıştırma) ve kalıcı disk önbelleği (`~/.kalfa/cache/`).
 - **Context yönetimi**: Alt çubukta canlı token tahmini, otomatik eski çıktı kısaltma, `/compact` ile özetleme ve `/ctx <sayı>`.
 - **Güvenlik**: `.gitignore` uyumu, hassas dosya koruması (`.env`, `.pem`, `.key`), tehlikeli komut engeli/zorunlu onayı, SSRF korumalı `web_fetch` ve web içeriği sonrası otomatik onay sıfırlama.
 - **Çoklu `/undo` ve `/diff`**: Dosya ve boş klasör değişiklikleri için çok adımlı geri alma.

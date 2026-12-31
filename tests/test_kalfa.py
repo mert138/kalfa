@@ -367,3 +367,90 @@ def test_compress_text_deduplicates_lines():
     out = web.compress_text(raw, query="esp32 240 mhz", max_chars=200)
     assert out.count("Repeated menu item here") <= 1
     assert "240 MHz" in out
+
+
+def test_outline_file_python_and_js(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    py_file = tmp_path / "mod.py"
+    py_file.write_text(
+        "class Worker:\n    def run(self, x: int):\n        return x + 1\n\ndef helper(a, b=2):\n    return a + b\n",
+        encoding="utf-8",
+    )
+    out = ws.run("outline_file", {"path": "mod.py"})
+    assert "class Worker" in out
+    assert "def run(self, x: int)" in out
+    assert "def helper(a, b=2)" in out
+    assert "return a + b" not in out
+
+    js_file = tmp_path / "app.js"
+    js_file.write_text("export async function fetchData(url) {\n  return url;\n}\nclass App {}\n", encoding="utf-8")
+    out_js = ws.run("outline_file", {"path": "app.js"})
+    assert "function fetchData" in out_js
+    assert "class App" in out_js
+
+
+def test_compact_list_files_and_grouped_search(tmp_path):
+    sub = tmp_path / "src" / "core"
+    sub.mkdir(parents=True)
+    (sub / "auth.py").write_text("def needle(): pass\n\ndef needle2(): pass\n", encoding="utf-8")
+    (sub / "db.py").write_text("x = 1\n", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+
+    listing = ws.run("list_files", {"path": "."})
+    assert "src/core/: auth.py, db.py" in listing
+
+    srch = ws.run("search", {"query": "needle"})
+    assert "src/core/auth.py:" in srch
+    assert " | " in srch
+
+
+def test_compress_shell_output_strips_ansi_and_prioritizes_errors():
+    noisy = "\x1b[32mINFO: starting...\x1b[0m\n" + ("tick\n" * 60) + ("verbose ok line\n" * 200) + "AssertionError: 1 != 2\nFAILED tests/test_a.py::test_x\n"
+    comp = kalfa.compress_shell_output(noisy, exit_code=1, max_chars=800)
+    assert "\x1b[" not in comp
+    assert "AssertionError" in comp
+    assert "FAILED tests/test_a.py::test_x" in comp
+    assert "60× tekrarlandı" in comp or "59× tekrarlandı" in comp
+    assert len(comp) < 1000
+
+
+def test_agent_loop_runs_safe_reads_in_parallel(tmp_path):
+    import threading
+    (tmp_path / "a.txt").write_text("aaa", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("bbb", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+    seen_threads = set()
+    orig_run = ws.run
+
+    def slow_run(name, args):
+        import time
+        seen_threads.add(threading.get_ident())
+        time.sleep(0.05)
+        return orig_run(name, args)
+
+    first_msg = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}},
+            {"id": "2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'}},
+        ],
+    }
+    second_msg = {"role": "assistant", "content": "done"}
+    cfg = {"base_url": "http://localhost:1234/v1", "model": "m", "api_key": "", "context_length": 16000}
+    with patch.object(ws, "run", side_effect=slow_run), patch.object(kalfa, "chat", side_effect=[first_msg, second_msg]):
+        res = kalfa.agent_loop(cfg, ws, [{"role": "user", "content": "read both"}], quiet=True)
+    assert res == "done"
+    assert len(seen_threads) >= 2
+
+
+def test_web_persistent_disk_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("KALFA_HOME", str(tmp_path))
+    web.clear_cache()
+    import time
+    web._cache_put("https://cached.example/page", time.monotonic(), "Kalıcı içerik")
+    # Belleği sıfırla, diskten tekrar yüklesin
+    web._CACHE.clear()
+    web._DISK_LOADED = False
+    assert web.web_fetch("https://cached.example/page", use_cache=True) == "Kalıcı içerik"
+    web.clear_cache()

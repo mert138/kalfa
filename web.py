@@ -1,13 +1,16 @@
-"""API anahtarı istemeyen hızlı web arama, paralel okuma ve SSRF koruması."""
+"""API anahtarı istemeyen hızlı web arama, paralel okuma, sıkıştırma ve SSRF koruması."""
 import ipaddress
+import json
+import os
 import re
 import socket
 import time
 from collections import OrderedDict
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-MAX_BYTES, MAX_REDIRECTS, CACHE_TTL, CACHE_MAX = 1_500_000, 5, 300, 64
-UA = "kalfa/0.5.0 (https://github.com/mert138/kalfa)"
+MAX_BYTES, MAX_REDIRECTS, CACHE_TTL, DISK_CACHE_TTL, CACHE_MAX = 1_500_000, 5, 300, 3600, 64
+UA = "kalfa/0.6.0 (https://github.com/mert138/kalfa)"
 DEFAULT_HEADERS = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
@@ -40,19 +43,62 @@ _STOP_WORDS = frozenset((
 ))
 _CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 _CLIENT = None
+_DISK_LOADED = False
 
 
-def _client():
-    global _CLIENT
-    if _CLIENT is None:
-        import httpx
-        _CLIENT = httpx.Client(timeout=20, headers=DEFAULT_HEADERS,
-                               limits=httpx.Limits(max_connections=8, max_keepalive_connections=4))
-    return _CLIENT
+def _disk_cache_path() -> Path:
+    return Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa")) / "cache" / "web.json"
+
+
+def _load_disk_cache():
+    global _DISK_LOADED
+    if _DISK_LOADED:
+        return
+    _DISK_LOADED = True
+    p = _disk_cache_path()
+    if not p.is_file():
+        return
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        wall_now, mono_now = time.time(), time.monotonic()
+        if isinstance(data, dict):
+            for url, entry in data.items():
+                if isinstance(entry, list) and len(entry) == 2:
+                    ts, val = entry
+                    age = wall_now - float(ts)
+                    if 0 <= age < DISK_CACHE_TTL and isinstance(val, str):
+                        _CACHE[url] = (mono_now - age, val)
+            while len(_CACHE) > CACHE_MAX:
+                _CACHE.popitem(last=False)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _save_disk_cache():
+    p = _disk_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        wall_now, mono_now = time.time(), time.monotonic()
+        payload = {}
+        for url, (ts_mono, val) in list(_CACHE.items())[-CACHE_MAX:]:
+            age = mono_now - ts_mono
+            if 0 <= age < DISK_CACHE_TTL:
+                payload[url] = [wall_now - age, val]
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
 
 
 def clear_cache():
+    global _DISK_LOADED
     _CACHE.clear()
+    _DISK_LOADED = True
+    try:
+        _disk_cache_path().unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _normalize_hits(raw, limit):
@@ -176,20 +222,32 @@ def _detect_encoding(ctype, raw_enc, data):
     return "utf-8"
 
 
+def _client():
+    global _CLIENT
+    if _CLIENT is None:
+        import httpx
+        _CLIENT = httpx.Client(timeout=20, headers=DEFAULT_HEADERS,
+                               limits=httpx.Limits(max_connections=8, max_keepalive_connections=4))
+    return _CLIENT
+
+
 def _cache_put(url, now, val):
     _CACHE[url] = (now, val)
     _CACHE.move_to_end(url)
     while len(_CACHE) > CACHE_MAX:
         _CACHE.popitem(last=False)
+    _save_disk_cache()
 
 
 def web_fetch(url, use_cache=True):
-    """URL'yi SSRF kontrolü ve keep-alive havuzuyla indirip metne çevirir."""
+    """URL'yi SSRF kontrolü, kalıcı disk önbelleği ve keep-alive havuzuyla indirip metne çevirir."""
     url = (url or "").strip()
     now = time.monotonic()
-    if use_cache and (hit := _CACHE.get(url)) and now - hit[0] < CACHE_TTL:
-        _CACHE.move_to_end(url)
-        return hit[1]
+    if use_cache:
+        _load_disk_cache()
+        if (hit := _CACHE.get(url)) and now - hit[0] < DISK_CACHE_TTL:
+            _CACHE.move_to_end(url)
+            return hit[1]
 
     client, current = _client(), url
     for _ in range(MAX_REDIRECTS):
