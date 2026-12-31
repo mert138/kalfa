@@ -257,3 +257,72 @@ def test_detect_test_command_and_kalfa_md(tmp_path):
 def test_normalize_turkish_command():
     assert kalfa.normalize_command("/arastır") == "/arastir"
     assert kalfa.normalize_command("/İZİN") == "/izin"
+
+
+def test_visible_hides_tool_call_and_parses_unclosed_xml():
+    raw = (
+        "Önce kontrol edeyim:<tool_call> <function=web_search>\n"
+        "<parameter=query> ESP32 overclock 240MHz </parameter>\n"
+    )
+    assert "<tool_call" not in kalfa.visible(raw)
+    assert "Önce kontrol edeyim:" == kalfa.visible(raw)
+
+    calls = kalfa.parse_inline_tool_calls(raw, {"web_search"})
+    assert len(calls) == 1
+    assert calls[0][0] == "web_search"
+    assert json.loads(calls[0][1]) == {"query": "ESP32 overclock 240MHz"}
+
+
+def test_parse_inline_tool_calls_json_and_unclosed_param_and_type_coercion():
+    # JSON formatı
+    j = '<tool_call>{"name": "read_file", "arguments": {"path": "a.py", "start": 5}}</tool_call>'
+    calls = kalfa.parse_inline_tool_calls(j, {"read_file"})
+    assert calls[0][0] == "read_file"
+    assert json.loads(calls[0][1]) == {"path": "a.py", "start": 5}
+
+    # Tamamen kapanmamış Qwen4 XML + tip dönüşümü
+    xml = "bakıyorum <tool_call><function=read_file><parameter=path>a.py<parameter=start>12"
+    calls2 = kalfa.parse_inline_tool_calls(xml, {"read_file"})
+    assert calls2[0][0] == "read_file"
+    assert json.loads(calls2[0][1]) == {"path": "a.py", "start": 12}
+
+    # Kod bloğu içindeki örnek çalıştırılmamalı
+    md = 'Örnek:\n```xml\n<tool_call><function=web_search><parameter=query>test</parameter></function></tool_call>\n```'
+    assert kalfa.parse_inline_tool_calls(md, {"web_search"}) == []
+    assert "<tool_call>" in kalfa.visible(md)
+
+
+def test_chat_recovers_inline_qwen_tool_call():
+    raw_content = "Bakayım:<tool_call> <function=web_search>\n<parameter=query> ESP32 240MHz"
+    sse_lines = [
+        f'data: {json.dumps({"choices": [{"delta": {"content": raw_content}}]})}',
+        'data: [DONE]',
+    ]
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.headers = {"content-type": "text/event-stream"}
+    fake_resp.iter_lines.return_value = iter(sse_lines)
+    fake_ctx = MagicMock()
+    fake_ctx.__enter__.return_value = fake_resp
+    fake_ctx.__exit__.return_value = False
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_ctx
+
+    cfg = {"base_url": "http://localhost:1234/v1", "model": "qwen4", "api_key": ""}
+    with patch.object(kalfa, "_http", return_value=fake_client):
+        msg = kalfa.chat(cfg, [{"role": "user", "content": "esp32"}], tools=kalfa.READ_ONLY_TOOL_DEFS, stream_output=False)
+    assert "<tool_call" not in msg["content"]
+    assert msg["tool_calls"][0]["function"]["name"] == "web_search"
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"query": "ESP32 240MHz"}
+
+
+def test_run_research_disables_extra_tool_calls(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    cfg = {"base_url": "http://localhost:1234/v1", "model": "qwen4", "api_key": ""}
+    fake_hits = [{"title": "ESP32", "url": "https://example.com/esp32", "text": "240 MHz", "date": ""}]
+    fake_pages = [("https://example.com/esp32", "ESP32 runs up to 240 MHz.", None)]
+    with patch("web.web_search", return_value=fake_hits), \
+         patch("web.fetch_many", return_value=fake_pages), \
+         patch.object(kalfa, "chat", return_value={"role": "assistant", "content": "ESP32 240 MHz çalışır."}) as mock_chat:
+        kalfa.run_research(cfg, ws, [kalfa.system_prompt(tmp_path)], "esp32 mhz")
+    assert mock_chat.call_args.kwargs["tools"] is None
