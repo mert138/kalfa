@@ -12,12 +12,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 HOME = Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa"))
 CONFIG, SESSIONS_DIR = HOME / "config.json", HOME / "sessions"
 ACCENT = "#ff9f43"
 MAX_OUTPUT, MAX_STEPS, MAX_FIXES, MAX_UNDO = 10000, 30, 2, 20
-DEFAULT_LOCAL_CTX, DEFAULT_CLOUD_CTX, CACHE_TTL = 16000, 64000, 15.0
+DEFAULT_LOCAL_CTX, DEFAULT_CLOUD_CTX, CACHE_TTL = 16000, 128000, 15.0
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
 
 SKIP_DIRS = frozenset((
@@ -57,10 +57,11 @@ PROVIDERS = {
     "2": ("Ollama (yerel)", "http://localhost:11434/v1", False),
     "3": ("OpenAI (API anahtarı)", "https://api.openai.com/v1", True),
     "4": ("OpenRouter (API anahtarı)", "https://openrouter.ai/api/v1", True),
-    "5": ("Başka (OpenAI uyumlu adres)", "", True),
+    "5": ("Google Gemini (OpenAI uyumlu)", "https://generativelanguage.googleapis.com/v1beta/openai", True),
+    "6": ("Başka (OpenAI uyumlu adres)", "", True),
 }
 COMMAND_NAMES = (
-    "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/init", "/model", "/setup",
+    "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/mcp", "/init", "/model", "/setup",
     "/test", "/diff", "/undo", "/compact", "/context", "/ctx", "/save", "/load",
     "/sessions", "/izin", "/clear", "/help", "/exit",
 )
@@ -84,8 +85,37 @@ _OUTLINE_RE = re.compile(
 )
 
 # ---------------- tembel (lazy) bağımlılıklar ----------------
-_CONSOLE = _HTTP_CLIENT = _TURBO_PROC = None
+_CONSOLE = _HTTP_CLIENT = _TURBO_PROC = _MCP_MANAGER = None
 ptk_prompt = None  # testlerde kolay monkeypatch için
+
+
+def _stop_mcp():
+    global _MCP_MANAGER
+    if _MCP_MANAGER is not None:
+        _MCP_MANAGER.close_all()
+        _MCP_MANAGER = None
+
+
+def _load_mcp(root: Path):
+    global _MCP_MANAGER
+    from mcp_client import MCPManager, has_mcp_config
+    _stop_mcp()
+    if not has_mcp_config(root):
+        return None
+    mgr = MCPManager(root)
+    mgr.connect_all()
+    _MCP_MANAGER = mgr
+    return mgr
+
+
+def _active_tool_defs(read_only: bool, no_tools: bool):
+    if no_tools:
+        return None
+    base = READ_ONLY_TOOL_DEFS if read_only else TOOLS
+    if _MCP_MANAGER is None or read_only:
+        return base
+    extra = _MCP_MANAGER.tool_defs()
+    return base + extra if extra else base
 
 
 def _stop_turbo():
@@ -295,6 +325,10 @@ TOOLS = [
        {"query": {"type": "string"}, "path": {"type": "string"}, "regex": {"type": "boolean"}, "glob": {"type": "string"}}, ["query"]),
     _t("edit_file", "Replace exact text in a file (read first).",
        {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "replace_all": {"type": "boolean"}}, ["path", "old", "new"]),
+    _t("multi_edit", "Apply multiple edits atomically across one or more files (single undo step).",
+       {"edits": {"type": "array", "items": {"type": "object", "properties": {
+           "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
+           "required": ["path", "old", "new"]}}}, ["edits"]),
     _t("write_file", "Create or overwrite a file.",
        {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
     _t("append_file", "Append text to a file.",
@@ -972,6 +1006,54 @@ class Workspace:
             if cnt > 1 and not args.get("replace_all", False):
                 return f"Error: 'old' text appeared {cnt} times. Add context or set replace_all=true."
             return self.change(args["path"], text.replace(old, new) if args.get("replace_all") else text.replace(old, new, 1))
+        if name == "multi_edit":
+            edits = args.get("edits") or []
+            if not isinstance(edits, list) or not edits:
+                return "Error: 'edits' must be a non-empty list."
+            staged, originals = {}, {}
+            for i, ed in enumerate(edits, 1):
+                if not isinstance(ed, dict) or not ed.get("path") or not ed.get("old"):
+                    return f"Error: edit #{i} requires 'path', 'old', and 'new'."
+                p_str = str(ed["path"])
+                f = self.path(p_str)
+                if not f.is_file():
+                    return f"Error: file not found (edit #{i}): {p_str}"
+                if f not in staged:
+                    raw_b = f.read_bytes()
+                    if b"\x00" in raw_b[:4096]:
+                        return f"Error: binary file (edit #{i}): {p_str}"
+                    originals[f] = raw_b
+                    staged[f] = raw_b.decode("utf-8").replace("\r\n", "\n")
+                old_s = str(ed["old"]).replace("\r\n", "\n")
+                new_s = str(ed.get("new") or "").replace("\r\n", "\n")
+                cnt = staged[f].count(old_s)
+                if cnt != 1:
+                    return f"Error: edit #{i} ({p_str}) 'old' must appear once, found {cnt}.{find_close_snippet(staged[f], old_s)}"
+                staged[f] = staged[f].replace(old_s, new_s, 1)
+            diffs, sensitive = [], []
+            for f, updated in staged.items():
+                old_t = originals[f].decode("utf-8")
+                if "\r\n" in old_t:
+                    updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
+                    staged[f] = updated
+                rel = self.rel(f)
+                if is_sensitive_path(f):
+                    sensitive.append(rel)
+                if (d := "\n".join(difflib.unified_diff(old_t.splitlines(), updated.splitlines(), rel, rel, lineterm=""))):
+                    diffs.append(d)
+            if not diffs:
+                return "No changes needed (all edits identical)."
+            _print_diff("\n\n".join(diffs), 8000)
+            q = f"{len(staged)} dosyada {len(edits)} düzenleme uygulansın mı?"
+            if sensitive:
+                q = f"HASSAS DOSYA ({', '.join(sensitive)}) dahil " + q
+            if not self.confirm(q, force=bool(sensitive)):
+                return "User rejected multi_edit."
+            for f, updated in staged.items():
+                self._remember_file(f)
+                f.write_bytes(updated.encode("utf-8"))
+            self._invalidate_cache()
+            return f"OK, applied {len(edits)} edits across {len(staged)} files."
         if name == "write_file":
             return self.change(args["path"], args["content"])
         if name == "append_file":
@@ -1253,7 +1335,10 @@ def _exec_tool_call(ws: Workspace, call, read_only: bool, c):
         hint = str(args.get("path") or args.get("query") or args.get("pattern")
                    or args.get("url") or args.get("source") or args.get("command") or "")
         c.print(f"[{ACCENT}]⏺[/] [bold]{_escape(name)}[/] [dim]{_escape(hint[:90])}[/]")
-        res = ws.run(name, args)
+        if _MCP_MANAGER is not None and _MCP_MANAGER.handles(name):
+            res = _MCP_MANAGER.call(name, args)
+        else:
+            res = ws.run(name, args)
     except KeyboardInterrupt:
         raise
     except Exception as e:
@@ -1264,7 +1349,7 @@ def _exec_tool_call(ws: Workspace, call, read_only: bool, c):
 
 def agent_loop(cfg, ws, messages, read_only=False, quiet=False, no_tools=False):
     ctx_limit = int(cfg.get("context_length") or default_ctx_for(cfg["base_url"]))
-    active_tools = None if no_tools else (READ_ONLY_TOOL_DEFS if read_only else TOOLS)
+    active_tools = _active_tool_defs(read_only, no_tools)
     c = _console()
     for _ in range(MAX_STEPS):
         if (pruned := prune_old_tool_outputs(messages, ctx_limit)) and not quiet:
@@ -1436,6 +1521,7 @@ LOGO = r""" _         _  __
 HELP = """/arastir <konu>   API'siz web araştırması (arama + paralel sayfa okuma)
 /plan <görev>     Salt okunur analiz ve adım adım plan modu
 /hizlandir        Yerel hızlandırıcı repo kur (llama.cpp/koboldcpp) & LM Studio kıyasla
+/mcp [reload]     MCP sunucularını listele veya yeniden bağlan (.kalfa/mcp.json)
 /init             Projeyi tarayıp KALFA.md kural dosyası oluştur
 /model [ad]       Aynı sunucuda hızlı model değiştir
 /setup            Sağlayıcı ve model ayarlarını yeniden kur
@@ -1459,7 +1545,8 @@ Kısayollar: @dosya.py (dosya ekle, Tab tamamla)  |  !komut (direkt çalıştır
 def banner(cfg, root: Path, ws: Workspace):
     from rich.text import Text
     extras = [x for x, ok in (("KALFA.md", (root / "KALFA.md").is_file() or (root / "AGENTS.md").is_file()),
-                              ("rg", ws._has_rg), ("git", ws._has_git)) if ok]
+                              ("rg", ws._has_rg), ("git", ws._has_git),
+                              (f"MCP:{len(_MCP_MANAGER.servers)}" if _MCP_MANAGER else "", bool(_MCP_MANAGER and _MCP_MANAGER.servers))) if ok]
     info = Text.assemble(
         (LOGO + "\n\n", f"bold {ACCENT}"),
         ("model   ", "dim"), cfg["model"], "\n",
@@ -1549,6 +1636,8 @@ def main(argv=None):
 
     import atexit
     atexit.register(_stop_turbo)
+    atexit.register(_stop_mcp)
+    _load_mcp(ws.root)
     if cfg.get("engine_id") and cfg.get("gguf_path"):
         try:
             from turbo import ensure_managed_engine
@@ -1613,6 +1702,15 @@ def main(argv=None):
         elif cmd == "/setup":
             if (nc := setup()):
                 cfg, messages, ws.web, ws.always, ws.todos = nc, [system_prompt(ws.root)], False, False, []
+        elif cmd == "/mcp":
+            if arg.strip().lower() in ("reload", "yenile"):
+                _load_mcp(ws.root)
+            if not _MCP_MANAGER or not (_MCP_MANAGER.status_rows()):
+                c.print("[dim]Tanımlı MCP sunucusu yok.[/] ~/.kalfa/mcp.json veya .kalfa/mcp.json oluştur (mcpServers formatında).")
+            else:
+                for sname, st, cnt, err in _MCP_MANAGER.status_rows():
+                    mark = f"[green]{st}[/], {cnt} araç" if st == "bağlı" else f"[red]{st}[/]: {_escape(err[:120])}"
+                    c.print(f"  [bold {ACCENT}]{_escape(sname)}[/] — {mark}")
         elif cmd in ("/hizlandir", "/turbo", "/bench"):
             try:
                 lms_u = cfg["base_url"] if is_local_url(cfg["base_url"]) and "1234" in cfg["base_url"] else "http://localhost:1234/v1"

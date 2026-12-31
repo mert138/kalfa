@@ -299,8 +299,9 @@ def discover_gguf_models() -> list[Path]:
     roots.extend([
         Path.home() / ".lmstudio" / "models",
         Path.home() / ".cache" / "lm-studio" / "models",
-        Path(r"C:\lmstudio\models"),
     ])
+    if platform.system().lower() == "windows":
+        roots.append(Path(r"C:\lmstudio\models"))
     seen, found = set(), []
     for r in roots:
         if not r.is_dir():

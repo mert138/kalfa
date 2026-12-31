@@ -556,3 +556,81 @@ def test_turbo_benchmark_counts_reasoning_tokens_for_ttft():
     assert res["exact"] is True
     assert res["tps"] == 30.0
     assert res["ttft_ms"] < 1000
+
+
+def test_multi_edit_atomic_and_single_undo(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws.always = True
+    f1 = tmp_path / "a.py"
+    f2 = tmp_path / "b.py"
+    f1.write_text("x = 1\n", encoding="utf-8")
+    f2.write_text("y = 2\n", encoding="utf-8")
+
+    # Hatalı bir düzenleme varsa hiçbir dosya değişmemeli (atomik)
+    ws.start_turn()
+    err = ws.run("multi_edit", {"edits": [
+        {"path": "a.py", "old": "x = 1", "new": "x = 10"},
+        {"path": "b.py", "old": "BULUNAMAYAN", "new": "y = 20"},
+    ]})
+    assert "Error:" in err
+    assert f1.read_text(encoding="utf-8") == "x = 1\n"
+    assert f2.read_text(encoding="utf-8") == "y = 2\n"
+
+    # Geçerli çok dosyalı düzenleme -> tek undo ile ikisi de geri dönmeli
+    ok = ws.run("multi_edit", {"edits": [
+        {"path": "a.py", "old": "x = 1", "new": "x = 10"},
+        {"path": "b.py", "old": "y = 2", "new": "y = 20"},
+    ]})
+    ws.commit_turn()
+    assert "OK, applied 2 edits across 2 files." == ok
+    assert f1.read_text(encoding="utf-8") == "x = 10\n"
+    assert f2.read_text(encoding="utf-8") == "y = 20\n"
+
+    ws.undo()
+    assert f1.read_text(encoding="utf-8") == "x = 1\n"
+    assert f2.read_text(encoding="utf-8") == "y = 2\n"
+
+
+def test_mcp_stdio_roundtrip(tmp_path):
+    import sys
+    import mcp_client
+
+    # Minimal sahte MCP stdio sunucusu
+    server_script = tmp_path / "fake_mcp.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    m, rid = req.get('method'), req.get('id')\n"
+        "    if rid is None:\n"
+        "        continue\n"
+        "    if m == 'initialize':\n"
+        "        res = {'protocolVersion': '2024-11-05', 'capabilities': {}, 'serverInfo': {'name': 'fake'}}\n"
+        "    elif m == 'tools/list':\n"
+        "        res = {'tools': [{'name': 'ping', 'description': 'Echo', 'inputSchema': {'type': 'object', 'properties': {'msg': {'type': 'string'}}}}]}\n"
+        "    elif m == 'tools/call':\n"
+        "        msg = req['params']['arguments'].get('msg', '')\n"
+        "        res = {'content': [{'type': 'text', 'text': f'pong:{msg}'}]}\n"
+        "    else:\n"
+        "        res = {}\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    kdir = tmp_path / ".kalfa"
+    kdir.mkdir()
+    (kdir / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"demo": {"command": sys.executable, "args": [str(server_script)]}}}),
+        encoding="utf-8",
+    )
+
+    mgr = mcp_client.MCPManager(tmp_path)
+    try:
+        count = mgr.connect_all()
+        assert count == 1
+        defs = mgr.tool_defs()
+        assert defs[0]["function"]["name"] == "mcp__demo__ping"
+        assert mgr.handles("mcp__demo__ping")
+        assert mgr.call("mcp__demo__ping", {"msg": "selam"}) == "pong:selam"
+    finally:
+        mgr.close_all()

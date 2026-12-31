@@ -1,36 +1,94 @@
 # kalfa
-Yerel modeller (LM Studio, Ollama) için sıfır kurulumlu terminal kodlama ajanı. OpenAI / OpenRouter uyumlu API'lerle de çalışır.
 
-Harici arama API anahtarı **istemez**; her bilgisayarda (`pip install .`) çalışır. `ripgrep` (`rg`) ve `git` kuruluysa otomatik hızlandırır, yoksa saf Python ile devam eder.
+[![CI](https://github.com/mert138/kalfa/actions/workflows/ci.yml/badge.svg)](https://github.com/mert138/kalfa/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-ff9f43.svg)](LICENSE)
 
-## Kurulum
-1. Python 3.10+ kurulu olsun.
-2. kalfa klasöründe `pip install .` (web araştırması dahil her şey kurulur).
-3. LM Studio'da Developer sekmesinden sunucuyu başlat (ya da Ollama açık olsun).
-4. Çalışacağın proje klasöründe `kalfa` yaz.
+Hızlı, kompakt, çapraz platform (**Windows / macOS / Linux**) terminal kodlama ajanı.  
+Yerel modeller (**LM Studio**, **Ollama**, **`llama.cpp`**, **`koboldcpp`**) ve bulut API'ler (**OpenAI**, **OpenRouter**, **Google Gemini**, herhangi bir OpenAI-uyumlu uç nokta) ile çalışır. Harici arama API anahtarı **istemez**.
 
-Araç kullanabilen (tool calling) bir model seç. Yerel modellerde context uzunluğunu en az `16000` yap.
+## Neden kalfa?
+- **Çok hızlı açılış:** Lazy import sayesinde `import kalfa` **~29 ms**, soğuk CLI **`--version` ~79 ms**.
+- **Az token, yüksek hız:**
+  - `outline_file` (Python `ast` + regex iskelet), dizin/dosya gruplamalı `list_files` / `search`,
+  - `compress_shell_output` (test/build loglarında ANSI temizliği ve hata odaklama),
+  - Sorgu odaklı web sıkıştırma (**~%94 daha küçük** sayfa çıktısı),
+  - Paralel salt-okunur araç çalıştırma ve kalıcı disk önbelleği (`~/.kalfa/cache/`).
+- **Gerçek kodlama ajanı:** Dosya okuma/yazma, atomik çok dosyalı `multi_edit`, `edit_file`, `glob_files`, `search` (`rg` varsa onu kullanır), `git_status` / `git_diff`, `run_command`, otomatik test-düzeltme döngüsü (`/test auto`), `/diff`, çok adımlı `/undo` ve `/plan`.
+- **MCP ekosistemi:** Sıfır ek bağımlılıklı stdio MCP istemcisi (`~/.kalfa/mcp.json` veya `.kalfa/mcp.json`).
+- **Yerel motor hızlandırma (`/hizlandir`):** Kurulumda veya istediğin zaman `ggml-org/llama.cpp` / `LostRuins/koboldcpp` kurar ve **LM Studio ile aynı promptta** canlı hız kıyaslaması yapar.
 
-## Öne Çıkan Özellikler
-- **API anahtarsız, sıkıştırılmış web araştırması**: `/arastir <konu>` arama yapar, 3 başarılı sayfayı paralel okur, sorguya en ilgili bölümleri seçip gürültüyü atarak modele çok daha az token ile verir (oranı ekranda gösterir).
-- **Proje hafızası**: Proje kökündeki `KALFA.md` / `AGENTS.md` ve `~/.kalfa/KALFA.md` otomatik yüklenir (`/init` ile oluşturabilirsin).
-- **Akıllı kod araçları**: `outline_file` (Python `ast` + regex iskelet), satır numaralı `read_file` (`start`/`end`), `glob_files`, dizin/dosya gruplamalı `list_files` ve `search` (`rg` varsa onu kullanır), yakın eşleşme ipuçlu `edit_file`, `git_status`, `git_diff`, `todo_write`.
-- **Ultra hızlı çalışma**: Tembel (lazy) importlar, keep-alive HTTP havuzu, paralel salt-okunur araç çalıştırma, `compress_shell_output` (test/build hata sıkıştırma) ve kalıcı disk önbelleği (`~/.kalfa/cache/`).
-- **Context yönetimi**: Alt çubukta canlı token tahmini, otomatik eski çıktı kısaltma, `/compact` ile özetleme ve `/ctx <sayı>`.
-- **Güvenlik**: `.gitignore` uyumu, hassas dosya koruması (`.env`, `.pem`, `.key`), tehlikeli komut engeli/zorunlu onayı, SSRF korumalı `web_fetch` ve web içeriği sonrası otomatik onay sıfırlama.
-- **Çoklu `/undo` ve `/diff`**: Dosya ve boş klasör değişiklikleri için çok adımlı geri alma.
-- **Oturum yönetimi**: `/save [ad]`, `/load <ad>`, `/sessions`.
-- **Yerel model hızlandırma & kıyas (`/hizlandir`)**: Kurulumda veya istediğin zaman `ggml-org/llama.cpp` / `LostRuins/koboldcpp` kurar, yerel `.gguf` modellerini otomatik bulur ve LM Studio ile **aynı promptta** (TTFT, tok/s, toplam süre) canlı kıyas yapar. Seçilen motor sonraki `kalfa` açılışlarında otomatik başlatılır.
-  - *Gerçek ölçüm (RTX 4060 8 GB, `Qwen4-35B-A3B-Q4_K_M.gguf`):* LM Studio **11.5 tok/s** (13.87 sn) → `llama.cpp b13876 (CUDA 13.5)` **29.8 tok/s** (7.23 sn) — **2.59× daha hızlı!**
-- **Kısayollar**: `@dosya.py` (prompta dosya ekle, Tab ile tamamla) ve `!komut` (model harcamadan direkt komut çalıştır).
-- **Tek seferlik (headless) mod**: `kalfa "README dosyasını özetle"` veya `kalfa --cwd . --yes "..."`.
+> **Gerçek ölçüm (RTX 4060 8 GB, `Qwen4-35B-A3B-Q4_K_M.gguf`, 160 token):**  
+> LM Studio: `11.5 tok/s` (`13.87 sn`) → `llama.cpp b13876 (CUDA 13.5)`: **`29.8 tok/s` (`7.23 sn`, 2.59× daha hızlı)**.
+
+## Kurulum (Windows / macOS / Linux)
+
+Python **3.10+** gerekir.
+
+```bash
+pip install git+https://github.com/mert138/kalfa.git
+```
+
+veya kaynaktan:
+
+```bash
+git clone https://github.com/mert138/kalfa.git
+cd kalfa
+pip install .
+```
+
+Ardından çalışacağın proje klasöründe:
+
+```bash
+kalfa
+```
+
+## MCP Yapılandırması
+
+`~/.kalfa/mcp.json` veya proje içinde `.kalfa/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}
+```
+
+Oturum içinde `/mcp` ile durumu gör, `/mcp reload` ile yeniden bağlan.
 
 ## Komutlar
-`/arastir <konu>` `/plan <görev>` `/hizlandir` `/init` `/model [ad]` `/setup` `/test [komut|auto]` `/diff` `/undo` `/compact` `/context` `/ctx <sayı>` `/save [ad]` `/load <ad>` `/sessions` `/izin` `/clear` `/help` `/exit`
 
-## Dikkat
-- Komutlar senin bilgisayarında çalışır. Onaylamadan önce oku. "soru sorma" (`s`) seçsen bile tehlikeli komutlar, silme işlemleri ve hassas dosyalar her zaman onay ister.
-- `/undo` sadece kalfa'nın dosya araçlarıyla yaptığı değişiklikleri geri alır, `run_command` etkilerini geri almaz.
-- API anahtarı `~/.kalfa/config.json` içinde düz metin durur.
-- Web araması anahtarsızdır (`ddgs`). Ücretsiz olduğu için bazen hız sınırına takılabilir.
-- Sohbete web içeriği girince "soru sorma" modu askıya alınır; `/clear` ile sıfırlanır.
+| Komut | Açıklama |
+| --- | --- |
+| `/arastir <konu>` | API anahtarsız web araması + paralel sayfa okuma + ~%94 sıkıştırma |
+| `/plan <görev>` | Salt okunur kod analizi ve adım adım plan |
+| `/hizlandir` | `llama.cpp` / `koboldcpp` kur & LM Studio ile aynı promptta kıyasla |
+| `/mcp [reload]` | MCP sunucularını listele veya yeniden yükle |
+| `/init` | Projeyi tarayıp `KALFA.md` kural dosyası oluştur |
+| `/model [ad]` | Aynı sunucuda hızlı model değiştir |
+| `/setup` | Sağlayıcı ve model ayarlarını yeniden kur |
+| `/test [komut\|auto]` | Test komutunu ayarla (`auto` otomatik algılar) |
+| `/diff` / `/undo` | Değişiklikleri görüntüle / çok adımlı geri al |
+| `/compact` / `/context` / `/ctx <n>` | Context özetle, token kullanımını gör, sınır ayarla |
+| `/save [ad]` / `/load <ad>` / `/sessions` | Oturum kaydet / yükle / listele |
+| `/izin` / `/clear` / `/help` / `/exit` | İzin durumu, sıfırlama, yardım, çıkış |
+
+Kısayollar: `@dosya.py` (Tab tamamlamalı dosya ekleme) · `!komut` (direkt shell) · `kalfa "tek seferlik görev"` (`--cwd`, `--model`, `--ctx`, `--yes`, `--version`).
+
+## Güvenlik Notları
+- Komutlar bilgisayarında çalışır; "soru sorma" (`s`) modunda bile tehlikeli komutlar, silme işlemleri ve hassas dosyalar (`.env`, `.pem`, `.key`) her zaman onay ister.
+- Sohbete web içeriği girdiğinde otomatik onay askıya alınır; SSRF korumasıyla yerel ağ adresleri engellenir.
+- `/undo` yalnızca Kalfa'nın dosya araçlarının (ve `multi_edit`'in) yaptığı değişiklikleri geri alır, `run_command` etkilerini geri almaz.
+- API anahtarı `~/.kalfa/config.json` içinde düz metin saklanır.
+
+## Geliştirme ve Testler
+
+```bash
+pip install . pytest
+python -m pytest -v
+```
+
+Sürüm geçmişi için [CHANGELOG.md](CHANGELOG.md), lisans için [LICENSE](LICENSE) (MIT).

@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **kalfa** are documented here.
+
+## [0.8.0] — 2027-01-01
+- **Stdio MCP client (`mcp_client.py`)**: Zero-dependency support for `mcpServers` via `~/.kalfa/mcp.json` or `.kalfa/mcp.json` with `/mcp` status/reload command.
+- **Atomic `multi_edit` tool**: Apply edits across one or multiple files in a single user-approved diff and rollbackable undo step.
+- **Cloud presets & larger contexts**: Added Google Gemini (OpenAI-compatible) preset and raised OpenAI/OpenRouter/Gemini default context allowance.
+- **Cross-platform CI & packaging**: GitHub Actions test matrix (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python 3.10/3.11/3.12), MIT `LICENSE`, clean OS-agnostic `README.md` (zero personal paths).
+
+## [0.7.1] — 2026-12-31
+- Auto-start managed `llama.cpp` / `koboldcpp` engine on launch (`ensure_managed_engine`).
+- Count `reasoning_content` tokens and `timings.prompt_ms` in benchmark TTFT.
+- Round VRAM display (`8 GB VRAM` instead of `7 GB`).
+
+## [0.7.0] — 2026-12-31
+- Added `turbo.py`: one-click installer for `ggml-org/llama.cpp` and `LostRuins/koboldcpp` plus side-by-side LM Studio benchmark (`/hizlandir`, `/turbo`, `/bench`).
+- Measured on RTX 4060 8 GB with `Qwen4-35B-A3B-Q4_K_M.gguf`: `11.5 → 29.8 tok/s` (**2.59×** faster).
+
+## [0.6.0] — 2026-12-31
+- Added `outline_file` (Python `ast` + regex), directory-grouped `list_files` / `search`, `compress_shell_output`, parallel read-only tool execution, and persistent disk cache.
+
+## [0.5.0] — 2026-12-31
+- Added query-aware web page compression (`web.compress_text`) reducing `/arastir` payloads by ~94%.
+
+## [0.4.2] — 2026-12-31
+- Fixed HTTP 403 `User-Agent` rejections and added fallback URL fetching in `fetch_many`.
+
+## [0.4.1] — 2026-12-31
+- Added inline Qwen XML/JSON `<tool_call>` recovery and disabled redundant tool calls during `/arastir` summarization.
+
+## [0.4.0] — 2026-12-31
+- Lazy imports (`import kalfa` ~670 ms → ~28 ms), keep-alive HTTP pooling, `os.scandir` file cache, and tighter code.
+
+## [0.3.0] — 2026-12-31
+- Initial GitHub release with bug fixes, keyless parallel web research, `KALFA.md`, `/plan`, `/compact`, sessions, multi-step `/undo`, `.gitignore`, and headless CLI flags.
