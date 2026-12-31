@@ -2,6 +2,16 @@
 
 All notable changes to **kalfa** are documented here.
 
+## [1.2.0] — 2027-01-01
+- **`/map`**: Compact token-budgeted repository symbol map built from cached `outline_source`.
+- **`git_log` tool & `/commit [msg]`**: Compact one-line commit history tool plus interactive AI commit message generation and approval.
+- **`/stats` & live `tok/s` toolbar badge**: Tracks turns, tool calls, generated tokens, average/last `tok/s`, and context utilization.
+- **`/export [file.md]`**: Export clean readable conversation logs to Markdown.
+- **`/checkpoint [name]` / `/rollback [name]`**: Non-destructive restore bookmarks (`git stash create` inside git repos, undo-stack markers otherwise).
+- **`/rewind`**: Drop the last user turn cleanly from conversation history.
+- **Piped stdin & `--json` mode**: Pipe outputs directly (`git diff | kalfa "review this"`) and emit machine-readable JSON in headless mode.
+- **Tests**: **70 passing tests**.
+
 ## [1.1.0] — 2027-01-01
 - **Deep performance optimization pass** across startup, file scanning, search, outline, and web compression (zero feature loss):
   - Lazy stdlib imports (`argparse`, `difflib`, `datetime`, `fnmatch`, `shutil`, `subprocess`) + lazy regex compilation (`_rx()`) + fast `-v`/`--version` path: `import kalfa` **29.2 ms → ~16 ms** (~43× faster than v0.3.0's 670 ms), cold CLI `--version` **93.9 ms → ~72 ms**.

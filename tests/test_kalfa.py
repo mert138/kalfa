@@ -968,3 +968,110 @@ def test_html_to_text_prestrips_large_script_and_style():
     assert "color:red" not in txt
     assert "var x=1" not in txt
     assert "Clean ESP32 240 MHz content." in txt
+
+
+def test_build_repo_map_compacts_symbols(tmp_path):
+    (tmp_path / "svc.py").write_text("class Engine:\n    def start(self):\n        pass\n\ndef boot():\n    pass\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("ignored non-code", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+    mp = kalfa.build_repo_map(ws)
+    assert "svc.py:" in mp
+    assert "class Engine" in mp
+    assert "def boot" in mp
+    assert "notes.txt" not in mp
+
+
+def test_export_session_md_creates_readable_file(tmp_path):
+    msgs = [
+        {"role": "system", "content": "secret sys"},
+        {"role": "user", "content": "Merhaba"},
+        {"role": "assistant", "content": "Selam, hazırım."},
+        {"role": "tool", "content": "OK"},
+    ]
+    out = kalfa.export_session_md(msgs, {"model": "qwen4"}, tmp_path / "out.md")
+    text = out.read_text(encoding="utf-8")
+    assert "secret sys" not in text
+    assert "## Kullanıcı" in text and "Merhaba" in text
+    assert "## kalfa" in text and "Selam, hazırım." in text
+
+
+def test_checkpoint_and_rollback_undo_fallback(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws._has_git = False
+    ws.always = True
+    f = tmp_path / "a.txt"
+    f.write_text("v1\n", encoding="utf-8")
+
+    cp_msg = kalfa.create_checkpoint(ws, "baslangic")
+    assert "baslangic" in cp_msg
+
+    ws.start_turn()
+    ws.run("edit_file", {"path": "a.txt", "old": "v1", "new": "v2"})
+    ws.commit_turn()
+    assert f.read_text(encoding="utf-8") == "v2\n"
+
+    rb_msg = kalfa.rollback_checkpoint(ws, "baslangic")
+    assert "geri alındı" in rb_msg
+    assert f.read_text(encoding="utf-8") == "v1\n"
+
+
+def test_rewind_last_turn():
+    msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    assert kalfa.rewind_last_turn(msgs) == 2
+    assert len(msgs) == 3
+    assert msgs[-1]["content"] == "a1"
+
+
+def test_record_gen_stats_and_format_stats():
+    kalfa._SESSION_STATS.update({"turns": 2, "tools": 3, "gen_chars": 0, "gen_s": 0.0, "last_tps": 0.0})
+    kalfa._record_gen_stats("x" * 350, 2.0)
+    assert kalfa._SESSION_STATS["last_tps"] == pytest.approx(50.0, rel=0.01)
+    st = kalfa.format_stats({"base_url": "http://127.0.0.1:8080/v1", "model": "qwen4", "context_length": 16000}, [{"role": "user", "content": "hi"}])
+    assert "Tur: 2" in st and "Araç çağrısı: 3" in st and "50.0 tok/s" in st
+
+
+def test_git_log_tool_calls_git_oneline(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws._has_git = True
+    with patch.object(ws, "git", return_value=(0, "abc1234 feat: hello\ndef5678 fix: bug\n")) as mock_git:
+        out = ws.run("git_log", {"count": 5})
+    mock_git.assert_called_once_with("log", "-n5", "--oneline", "--no-decorate")
+    assert "abc1234 feat: hello" in out
+
+
+def test_parse_args_supports_json_flag():
+    args = kalfa.parse_args(["--json", "--yes", "summarize"])
+    assert args.json_mode is True
+    assert args.yes is True
+    assert args.prompt == ["summarize"]
+
+
+def test_commit_flow_generates_and_commits_on_confirm(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws._has_git = True
+    calls = []
+
+    def fake_git(*gargs):
+        calls.append(gargs)
+        if gargs == ("status", "-sb"):
+            return 0, "## main\n M app.py"
+        if gargs == ("status", "--porcelain"):
+            return 0, " M app.py"
+        if gargs == ("diff", "--cached"):
+            return 0, ""
+        if gargs == ("diff",):
+            return 0, "-a\n+b"
+        return 0, "[main 1234] feat: update app"
+
+    with patch.object(ws, "git", side_effect=fake_git), \
+         patch.object(ws, "confirm", return_value=True), \
+         patch.object(kalfa, "chat", return_value={"role": "assistant", "content": "feat: update app"}):
+        kalfa.run_commit_flow({"base_url": "http://localhost:1234/v1", "model": "m"}, ws, [])
+    assert ("add", "-A") in calls
+    assert ("commit", "-m", "feat: update app") in calls

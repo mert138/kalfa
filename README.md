@@ -74,6 +74,12 @@ Oturum içinde `/mcp` ile durumu gör, `/mcp reload` ile yeniden bağlan.
 | `/mcp [add <ad>\|reload]` | MCP sunucularını listele, hazır şablondan ekle (`filesystem`, `git`, `fetch`, `memory`, `sqlite`, `github`) veya yenile |
 | `/hooks` | Aktif hook kurallarını listele (`.kalfa/hooks.json`) |
 | `/skills` | Skills ve özel slash komutlarını listele (`.kalfa/skills/`, `.kalfa/commands/`) |
+| `/map` | Projenin kompakt sınıf/fonksiyon haritasını çıkar |
+| `/commit [mesaj]` | AI commit mesajı üretip onaylı commit at |
+| `/stats` | Tur, araç sayısı, `tok/s` hız ve bağlam istatistikleri |
+| `/export [dosya.md]` | Sohbeti temiz Markdown dosyasına aktar |
+| `/checkpoint [ad]` / `/rollback [ad]` | Güvenli geri dönüş noktası kaydet / geri yükle |
+| `/rewind` | Son kullanıcı turunu sohbet geçmişinden çıkar |
 | `/open <dosya[:satır]>` | Dosyayı VS Code / Cursor / sistem editöründe aç |
 | `/init` | Projeyi tarayıp `KALFA.md` kural dosyası oluştur |
 | `/model [ad]` | Aynı sunucuda hızlı model değiştir |
@@ -84,7 +90,7 @@ Oturum içinde `/mcp` ile durumu gör, `/mcp reload` ile yeniden bağlan.
 | `/save [ad]` / `/load <ad>` / `/sessions` | Oturum kaydet / yükle / listele |
 | `/izin` / `/clear` / `/help` / `/exit` | İzin durumu, sıfırlama, yardım, çıkış |
 
-Kısayollar: `@dosya.py` (Tab tamamlamalı dosya ekleme) · `!komut` (direkt shell) · `kalfa "tek seferlik görev"` (`--cwd`, `--model`, `--ctx`, `--yes`, `--version`).
+Kısayollar: `@dosya.py` (Tab tamamlamalı dosya ekleme) · `!komut` (direkt shell) · `git diff | kalfa "incele"` (piped stdin) · `kalfa --json "görev"` (`--cwd`, `--model`, `--ctx`, `--yes`, `--version`).
 
 ## Güvenlik Notları
 - Komutlar bilgisayarında çalışır; "soru sorma" (`s`) modunda bile tehlikeli komutlar, silme işlemleri ve hassas dosyalar (`.env`, `.pem`, `.key`) her zaman onay ister.

@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 HOME = Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa"))
 CONFIG, SESSIONS_DIR = HOME / "config.json", HOME / "sessions"
 ACCENT = "#ff9f43"
@@ -69,16 +69,18 @@ PROVIDERS = {
     "7": ("Başka (OpenAI uyumlu adres)", "", True),
 }
 COMMAND_NAMES = (
-    "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/mcp", "/hooks", "/skills",
-    "/open", "/init", "/model", "/setup", "/test", "/diff", "/undo", "/compact", "/context",
-    "/ctx", "/save", "/load", "/sessions", "/izin", "/clear", "/help", "/exit",
+    "/arastir", "/plan", "/map", "/commit", "/stats", "/export", "/checkpoint", "/rollback",
+    "/rewind", "/hizlandir", "/turbo", "/bench", "/mcp", "/hooks", "/skills", "/open", "/init",
+    "/model", "/setup", "/test", "/diff", "/undo", "/compact", "/context", "/ctx", "/save",
+    "/load", "/sessions", "/izin", "/clear", "/help", "/exit",
 )
 READ_ONLY_TOOLS = frozenset((
     "list_files", "read_file", "outline_file", "glob_files", "search",
-    "git_status", "git_diff", "web_search", "web_fetch", "todo_write", "load_skill", "delegate",
+    "git_status", "git_diff", "git_log", "web_search", "web_fetch", "todo_write", "load_skill", "delegate",
 ))
 _EDIT_TOOLS = frozenset(("edit_file", "multi_edit", "write_file", "append_file"))
-_PARALLEL_SAFE = frozenset(("list_files", "glob_files", "outline_file", "search", "git_status", "git_diff"))
+_PARALLEL_SAFE = frozenset(("list_files", "glob_files", "outline_file", "search", "git_status", "git_diff", "git_log"))
+_SESSION_STATS = {"turns": 0, "tools": 0, "gen_chars": 0, "gen_s": 0.0, "last_tps": 0.0}
 
 # ---------------- tembel (lazy) bağımlılıklar ----------------
 _CONSOLE = _HTTP_CLIENT = _TURBO_PROC = _MCP_MANAGER = None
@@ -361,6 +363,7 @@ TOOLS = [
     _t("delete_file", "Delete a file or empty directory.", {"path": {"type": "string"}}, ["path"]),
     _t("git_status", "Show git status (read-only)."),
     _t("git_diff", "Show git diff (read-only).", {"path": {"type": "string"}}),
+    _t("git_log", "Show compact recent git commits (read-only).", {"count": {"type": "integer"}}),
     _t("todo_write", "Update visible task checklist.",
        {"items": {"type": "array", "items": {"type": "object", "properties": {
            "text": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}},
@@ -1267,6 +1270,10 @@ class Workspace:
             p = (args.get("path") or "").strip()
             code, out = self.git(*(("diff", "--", p) if p else ("diff",)))
             return (out[:MAX_OUTPUT] or "(no diff)") if code == 0 else (out.strip() or "git diff failed.")
+        if name == "git_log":
+            n = min(max(int(args.get("count") or 10), 1), 30)
+            code, out = self.git("log", f"-n{n}", "--oneline", "--no-decorate")
+            return out.strip()[:MAX_OUTPUT] or ("(no commits)" if code == 0 else "git log failed.")
         if name == "todo_write":
             self.todos = [{"text": str(it.get("text", "")).strip(), "status": str(it.get("status", "pending"))}
                           for it in (args.get("items") or ()) if isinstance(it, dict) and str(it.get("text", "")).strip()]
@@ -1451,9 +1458,19 @@ def _to_anthropic_payload(cfg, messages, tools=None):
     return body
 
 
+def _record_gen_stats(out_text: str, elapsed_s: float):
+    if elapsed_s <= 0 or not out_text:
+        return
+    toks = max(1.0, len(out_text) / 3.5)
+    _SESSION_STATS["gen_chars"] += len(out_text)
+    _SESSION_STATS["gen_s"] += elapsed_s
+    _SESSION_STATS["last_tps"] = toks / elapsed_s
+
+
 def anthropic_chat(cfg, messages, tools=None, stream_output=True):
     """Anthropic Claude Messages API SSE akışı (OpenAI mesaj formatına çevrilmiş)."""
     text, blocks, last_render, last_len, stop_reason = "", {}, 0.0, 0, None
+    t_start = time.perf_counter()
     body = _to_anthropic_payload(cfg, messages, tools=tools)
     url = f"{cfg['base_url'].rstrip('/')}/messages"
     headers = auth(cfg)
@@ -1521,6 +1538,7 @@ def anthropic_chat(cfg, messages, tools=None, stream_output=True):
             msg["tool_calls"] = tcs
     if stop_reason == "max_tokens" and stream_output:
         _console().print("[dim](yanıt max_tokens sınırında kesildi)[/]")
+    _record_gen_stats(text, time.perf_counter() - t_start)
     return msg
 
 
@@ -1528,6 +1546,7 @@ def chat(cfg, messages, tools=None, stream_output=True):
     """Keep-alive bağlantıyla akıtarak yanıt alır (OpenAI-uyumlu + Anthropic Claude)."""
     if _is_anthropic(cfg):
         return anthropic_chat(cfg, messages, tools=tools, stream_output=stream_output)
+    t_start = time.perf_counter()
     text, calls, seen_sse, non_sse, last_render, last_len, finish_reason = "", {}, False, [], 0.0, 0, None
     body = {"model": cfg["model"], "messages": messages, "stream": True}
     if tools:
@@ -1625,6 +1644,7 @@ def chat(cfg, messages, tools=None, stream_output=True):
             msg["tool_calls"] = tcs
     if finish_reason == "length" and stream_output:
         _console().print("[dim](yanıt token sınırında kesildi — model max tokens / context ayarını yükseltebilirsin)[/]")
+    _record_gen_stats(text, time.perf_counter() - t_start)
     return msg
 
 
@@ -1644,6 +1664,7 @@ def _is_parallel_safe(ws: Workspace, name: str, args: dict) -> bool:
 
 
 def _exec_tool_call(cfg, ws: Workspace, call, read_only: bool, c, hooks: dict | None = None):
+    _SESSION_STATS["tools"] += 1
     name = call["function"]["name"]
     if read_only and name not in READ_ONLY_TOOLS:
         return {"role": "tool", "tool_call_id": call["id"],
@@ -1756,6 +1777,7 @@ def agent_loop(cfg, ws, messages, read_only=False, quiet=False, no_tools=False, 
 
 
 def run_task(cfg, ws, messages, task, read_only=False, quiet=False, no_tools=False):
+    _SESSION_STATS["turns"] += 1
     ws.start_turn()
     if "http" in task:
         ws.urls.update(_rx("url", r"https?://[^\s<>\"']+").findall(task))
@@ -1834,6 +1856,140 @@ def compact_history(cfg, ws, messages):
     return new_msgs
 
 
+def build_repo_map(ws: Workspace, max_chars: int = 3200) -> str:
+    """Projenin önemli kaynak dosyalarını ve sınıf/fonksiyon imzalarını kompakt harita olarak üretir."""
+    code_exts = frozenset((".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php"))
+    parts, used = [], 0
+    for f in ws.files(ws.root):
+        if f.suffix.lower() not in code_exts or is_sensitive_path(f):
+            continue
+        rel = ws.rel(f)
+        try:
+            text = ws._read_cached(f)
+        except (OSError, ValueError):
+            continue
+        outline = outline_source(f, text)
+        if outline == "(no symbols found)":
+            continue
+        syms = [ln.strip().split(": ", 1)[-1].split("(")[0][:45] for ln in outline.splitlines()[:10]]
+        entry = f"{rel}: " + ", ".join(syms)
+        if parts and used + len(entry) + 1 > max_chars:
+            parts.append("... (harita kısaltıldı)")
+            break
+        parts.append(entry)
+        used += len(entry) + 1
+    return "\n".join(parts) or "(kaynak sembolü bulunamadı)"
+
+
+def export_session_md(messages, cfg, dest: Path) -> Path:
+    lines = [f"# kalfa sohbet kaydı ({cfg.get('model', 'unknown')})", ""]
+    for m in messages:
+        role = m.get("role")
+        content = str(m.get("content") or "").strip()
+        if role == "system" or not content:
+            continue
+        if role == "user":
+            lines.extend(["## Kullanıcı", "", content, ""])
+        elif role == "assistant":
+            lines.extend(["## kalfa", "", content, ""])
+        elif role == "tool":
+            short = content[:400] + ("..." if len(content) > 400 else "")
+            lines.extend(["```text", short, "```", ""])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("\n".join(lines), encoding="utf-8")
+    return dest
+
+
+def format_stats(cfg, messages) -> str:
+    used = estimate_tokens(messages)
+    limit = int(cfg.get("context_length") or default_ctx_for(cfg["base_url"], cfg.get("model", "")))
+    avg_tps = (_SESSION_STATS["gen_chars"] / 3.5 / _SESSION_STATS["gen_s"]) if _SESSION_STATS["gen_s"] > 0 else 0.0
+    out_tok = int(_SESSION_STATS["gen_chars"] / 3.5)
+    return (
+        f"Tur: {_SESSION_STATS['turns']}  |  Araç çağrısı: {_SESSION_STATS['tools']}  |  Üretilen: ~{out_tok} tok\n"
+        f"Hız: ort. {avg_tps:.1f} tok/s (son: {_SESSION_STATS['last_tps']:.1f} tok/s)  |  "
+        f"Bağlam: ~{used}/{limit} ({used / limit * 100:.0f}%)"
+    )
+
+
+def create_checkpoint(ws: Workspace, name: str) -> str:
+    if not hasattr(ws, "_checkpoints"):
+        ws._checkpoints = {}
+    key = _slug(name) or f"cp{len(ws._checkpoints) + 1}"
+    if ws._has_git:
+        code, ref = ws.git("stash", "create", f"kalfa:{key}")
+        if code == 0 and ref.strip():
+            ws._checkpoints[key] = ("git", ref.strip())
+            return f"Checkpoint kaydedildi: {key} (git {ref.strip()[:8]})"
+    ws._checkpoints[key] = ("undo", len(ws.undo_stack))
+    return f"Checkpoint kaydedildi: {key} (undo seviyesi: {len(ws.undo_stack)})"
+
+
+def rollback_checkpoint(ws: Workspace, name: str) -> str:
+    cps = getattr(ws, "_checkpoints", {})
+    if not cps:
+        return "Kayıtlı checkpoint yok."
+    key = _slug(name) if name.strip() else list(cps)[-1]
+    if key not in cps:
+        return f"Bulunamadı: {key}. Mevcut: {', '.join(cps)}"
+    kind, val = cps[key]
+    if kind == "git":
+        code, out = ws.git("stash", "apply", "--index", val)
+        if code != 0:
+            code, out = ws.git("stash", "apply", val)
+        ws._invalidate_cache()
+        return f"Checkpoint geri yüklendi: {key}" if code == 0 else f"Geri yükleme hatası: {out[:200]}"
+    reverted = 0
+    while len(ws.undo_stack) > val:
+        reverted += ws.undo()
+    return f"Checkpoint '{key}' konumuna dönüldü ({reverted} öğe geri alındı)."
+
+
+def rewind_last_turn(messages: list) -> int:
+    """Son kullanıcı mesajı ve sonrasını sohbet geçmişinden çıkar."""
+    for i in range(len(messages) - 1, 0, -1):
+        if messages[i].get("role") == "user":
+            removed = len(messages) - i
+            del messages[i:]
+            return removed
+    return 0
+
+
+def run_commit_flow(cfg, ws: Workspace, messages, custom_msg: str = ""):
+    c = _console()
+    if not ws._has_git:
+        c.print("[yellow]git kurulu değil.[/]"); return
+    _, status = ws.git("status", "-sb")
+    if not status.strip() or len(status.strip().splitlines()) <= 1 and "nothing" in status.lower():
+        _, st_p = ws.git("status", "--porcelain")
+        if not st_p.strip():
+            c.print("[dim]Commit edilecek değişiklik yok.[/]"); return
+    _, diff_cached = ws.git("diff", "--cached")
+    _, diff_work = ws.git("diff")
+    use_all = not bool(diff_cached.strip())
+    diff_src = (diff_work if use_all else diff_cached)[:4000]
+    msg = custom_msg.strip()
+    if not msg:
+        with c.status("Commit mesajı üretiliyor..."):
+            req = [
+                {"role": "system", "content": "Write a concise single-line conventional commit message (max 72 chars). Output ONLY the message."},
+                {"role": "user", "content": f"Status:\n{status[:800]}\n\nDiff:\n{diff_src}"},
+            ]
+            msg = (chat(cfg, req, tools=None, stream_output=False).get("content") or "").strip().splitlines()[0].strip("`\"' ")
+    if not msg:
+        c.print("[yellow]Commit mesajı üretilemedi.[/]"); return
+    scope_txt = "tüm değişiklikler (git add -A)" if use_all else "staged değişiklikler"
+    c.print(f"[bold]Commit ({scope_txt}):[/] {msg}")
+    if ws.confirm("Commit atayım mı?", force=True):
+        if use_all:
+            ws.git("add", "-A")
+        code, out = ws.git("commit", "-m", msg)
+        if code == 0:
+            c.print(f"[green]✓[/] Commit tamamlandı: {_escape(msg)}")
+        else:
+            c.print(f"[red]Commit hatası:[/] {_escape(out[:300])}")
+
+
 def generate_kalfa_md(ws: Workspace) -> str:
     entries = []
     for p, is_d in ws.iter_entries(ws.root, 2, True):
@@ -1906,6 +2062,13 @@ LOGO = r""" _         _  __
 
 HELP = """/arastir <konu>     API'siz web araştırması (arama + paralel sıkıştırma)
 /plan <görev>       Salt okunur analiz, plan ve onaylı uygulama modu
+/map                Projenin kompakt sınıf/fonksiyon haritasını çıkar
+/commit [mesaj]     Değişiklikler için AI commit mesajı üret & onayla
+/stats              Tur, araç, ort./son tok/s ve bağlam istatistikleri
+/export [dosya.md]  Sohbeti temiz Markdown dosyasına aktar
+/checkpoint [ad]    Güvenli geri dönüş noktası kaydet
+/rollback [ad]      Kaydedilen checkpoint'e geri dön
+/rewind             Son kullanıcı turunu sohbet geçmişinden çıkar
 /hizlandir          Yerel hızlandırıcı repo kur (llama.cpp/koboldcpp) & kıyasla
 /mcp [add <ad>|reload] MCP sunucularını listele, şablondan ekle veya yenile
 /hooks              Tanımlı hooks kurallarını listele (.kalfa/hooks.json)
@@ -1999,6 +2162,7 @@ def parse_args(argv=None):
     p.add_argument("--cwd", help="Çalışma klasörü")
     p.add_argument("--ctx", type=int, help="Context sınırı (token)")
     p.add_argument("--yes", action="store_true", help="Tehlikesiz işlemleri otomatik onayla")
+    p.add_argument("--json", dest="json_mode", action="store_true", help="Tek seferlik modda JSON çıktı ver")
     p.add_argument("-v", "--version", action="version", version=f"kalfa {__version__}")
     return p.parse_args(argv)
 
@@ -2074,12 +2238,31 @@ def main(argv=None):
         except Exception as e:
             _console().print(f"[yellow]Yönetilen motor başlatılamadı:[/] {_escape(e)}")
     if args.prompt:
+        task_text = expand_at_files(" ".join(args.prompt), ws)
+        if not sys.stdin.isatty():
+            try:
+                piped = sys.stdin.read(24_000)
+                if piped.strip():
+                    task_text += f"\n\n--- stdin ---\n{piped}"
+            except OSError:
+                pass
         try:
-            run_task(cfg, ws, messages, expand_at_files(" ".join(args.prompt), ws))
+            final_out = run_task(cfg, ws, messages, task_text, quiet=bool(args.json_mode))
+            if args.json_mode:
+                sys.stdout.write(json.dumps({
+                    "version": __version__,
+                    "model": cfg["model"],
+                    "response": final_out,
+                    "stats": _SESSION_STATS,
+                }, ensure_ascii=False) + "\n")
         except KeyboardInterrupt:
             _console().print("\n[yellow]Durduruldu.[/]"); return 130
         except _http_err_types() as e:
-            _console().print(f"[red]{_escape(e)}[/]"); return 1
+            if args.json_mode:
+                sys.stdout.write(json.dumps({"error": str(e)}, ensure_ascii=False) + "\n")
+            else:
+                _console().print(f"[red]{_escape(e)}[/]")
+            return 1
         return 0
 
     from prompt_toolkit import PromptSession
@@ -2095,9 +2278,10 @@ def main(argv=None):
 
     def toolbar():
         used = estimate_tokens(messages)
-        limit = int(cfg.get("context_length") or default_ctx_for(cfg["base_url"]))
+        limit = int(cfg.get("context_length") or default_ctx_for(cfg["base_url"], cfg.get("model", "")))
         flags = [x for x, on in (("web", ws.web), ("oto-onay", ws.always)) if on]
-        return f" {cfg['model']}  |  ~{used / 1000:.1f}k/{limit // 1000}k token" + (f"  |  {','.join(flags)}" if flags else "") + "  |  /help"
+        spd = f"  |  {_SESSION_STATS['last_tps']:.1f} t/s" if _SESSION_STATS["last_tps"] > 0 else ""
+        return f" {cfg['model']}{spd}  |  ~{used / 1000:.1f}k/{limit // 1000}k token" + (f"  |  {','.join(flags)}" if flags else "") + "  |  /help"
 
     while True:
         try:
@@ -2246,6 +2430,23 @@ def main(argv=None):
                 _print_text(open_in_editor(ws, arg))
             except ValueError as e:
                 c.print(f"[red]{_escape(e)}[/]")
+        elif cmd == "/map":
+            _print_text(build_repo_map(ws))
+        elif cmd == "/stats":
+            _print_text(format_stats(cfg, messages))
+        elif cmd == "/export":
+            target = ws.path(arg.strip() or "kalfa-sohbet.md")
+            export_session_md(messages, cfg, target)
+            c.print(f"[green]✓[/] Dışa aktarıldı: {_escape(ws.rel(target))}")
+        elif cmd == "/checkpoint":
+            _print_text(create_checkpoint(ws, arg.strip()))
+        elif cmd == "/rollback":
+            _print_text(rollback_checkpoint(ws, arg.strip()))
+        elif cmd == "/rewind":
+            removed = rewind_last_turn(messages)
+            c.print(f"[yellow]{removed} mesaj geri sarıldı.[/]" if removed else "[dim]Geri sarılacak tur yok.[/]")
+        elif cmd == "/commit":
+            run_commit_flow(cfg, ws, messages, arg.strip())
         elif cmd == "/init":
             if (ws.root / "KALFA.md").exists():
                 c.print("[yellow]KALFA.md zaten var.[/]")
