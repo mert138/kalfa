@@ -894,11 +894,13 @@ def test_diff_stats_counts_added_and_removed():
 
 
 def test_open_in_editor_uses_code_cli(tmp_path):
+    import shutil
+    import subprocess
     f = tmp_path / "app.py"
     f.write_text("x = 1\n", encoding="utf-8")
     ws = kalfa.Workspace(tmp_path)
-    with patch.object(kalfa.shutil, "which", side_effect=lambda x: "/usr/bin/code" if x == "code" else None), \
-         patch.object(kalfa.subprocess, "Popen") as mock_popen:
+    with patch.object(shutil, "which", side_effect=lambda x: "/usr/bin/code" if x == "code" else None), \
+         patch.object(subprocess, "Popen") as mock_popen:
         msg = kalfa.open_in_editor(ws, "app.py:42")
     assert "code içinde açıldı" in msg
     assert mock_popen.call_args[0][0][1:] == ["-g", f"{f}:42"]
@@ -933,3 +935,36 @@ def test_web_fetch_rejects_non_text_content_type():
     with patch.object(web, "check_url"), patch.object(web, "_client", return_value=fake_client):
         with pytest.raises(ValueError, match="Metin olmayan"):
             web.web_fetch("https://example.com/pic.png", use_cache=False)
+
+
+def test_outline_and_search_caches_invalidate_on_edit(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws.always = True
+    f = tmp_path / "mod.py"
+    f.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+
+    o1 = ws.run("outline_file", {"path": "mod.py"})
+    assert "def alpha" in o1
+    s1 = ws.run("search", {"query": "alpha"})
+    assert "mod.py:1:" in s1
+
+    # edit_file önbelleği temizlemeli
+    ws.run("edit_file", {"path": "mod.py", "old": "def alpha", "new": "def beta"})
+    o2 = ws.run("outline_file", {"path": "mod.py"})
+    assert "def beta" in o2 and "def alpha" not in o2
+    s2 = ws.run("search", {"query": "beta"})
+    assert "mod.py:1:" in s2
+    assert ws.run("search", {"query": "alpha"}) == "No matches."
+
+
+def test_html_to_text_prestrips_large_script_and_style():
+    html = (
+        "<html><head><title>Fast</title>"
+        "<style>" + ("body{color:red;}" * 200) + "</style>"
+        "<script>" + ("var x=1;" * 500) + "</script>"
+        "</head><body><p>Clean ESP32 240 MHz content.</p></body></html>"
+    )
+    txt = web.html_to_text(html)
+    assert "color:red" not in txt
+    assert "var x=1" not in txt
+    assert "Clean ESP32 240 MHz content." in txt

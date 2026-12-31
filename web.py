@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 MAX_BYTES, MAX_REDIRECTS, CACHE_TTL, DISK_CACHE_TTL, CACHE_MAX = 1_500_000, 5, 300, 3600, 64
-UA = "kalfa/0.6.0 (https://github.com/mert138/kalfa)"
+UA = "kalfa/1.1.0 (https://github.com/mert138/kalfa)"
 DEFAULT_HEADERS = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
@@ -23,6 +23,12 @@ _META_CHARSET_RE = re.compile(r"<meta[^>]+charset=[\"']?([^\s\"'/>]+)", re.I)
 _CITE_RE = re.compile(r"\[(?:\d+|edit|değiştir|kaynak belirtilmeli|citation needed|note \d+)\]", re.I)
 _WORD_RE = re.compile(r"[a-zçğıöşü0-9]{2,}", re.I)
 _NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:mhz|ghz|khz|kb|mb|gb|tb|w|v|ma|a|ms|s|nm|°c|%|x)?\b", re.I)
+_WANTS_NUM_RE = re.compile(r"\b(kaç|ne kadar|max|min|hız|mhz|ghz|fiyat|sürüm|version|how|much|many|fast|speed)\b", re.I)
+_SKIP_TAGS = frozenset(("script", "style", "noscript", "svg", "nav", "footer", "header", "form", "aside", "iframe", "button"))
+_BLOCK_TAGS = frozenset(("p", "div", "section", "article", "br", "tr", "pre", "blockquote"))
+_HEADING_TAGS = {"h1": "# ", "h2": "## ", "h3": "### ", "h4": "#### "}
+_BIG_SKIP_RE = re.compile(r"<(script|style|noscript|svg)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_PARSER_CLS = None
 _CUT_HEADINGS = frozenset((
     "references", "external links", "see also", "further reading", "notes", "bibliography",
     "kaynakça", "kaynaklar", "dış bağlantılar", "ayrıca bakınız", "ilgili konular", "notlar",
@@ -158,58 +164,91 @@ def check_url(url):
             raise ValueError("Yerel ağ adresleri okunamaz.")
 
 
+def _norm_ws(s: str) -> str:
+    if "\t" in s or "\r" in s or "\f" in s or "\v" in s or "  " in s:
+        return _WS_RE.sub(" ", s).strip()
+    return s.strip()
+
+
+def _get_parser_cls():
+    global _PARSER_CLS
+    if _PARSER_CLS is None:
+        from html.parser import HTMLParser
+
+        class _P(HTMLParser):
+            __slots__ = ("out", "title", "skip", "in_title", "prefix")
+
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.out, self.title, self.skip, self.in_title, self.prefix = [], [], 0, False, ""
+
+            def handle_starttag(self, tag, _attrs):
+                if tag == "title":
+                    self.in_title = True
+                elif tag in _SKIP_TAGS:
+                    self.skip += 1
+                elif not self.skip:
+                    h = _HEADING_TAGS.get(tag)
+                    if h:
+                        self.out.append("\n"); self.prefix = h
+                    elif tag == "li":
+                        self.out.append("\n"); self.prefix = "- "
+                    elif tag in _BLOCK_TAGS:
+                        self.out.append("\n")
+
+            def handle_endtag(self, tag):
+                if tag == "title":
+                    self.in_title = False
+                elif tag in _SKIP_TAGS:
+                    if self.skip:
+                        self.skip -= 1
+                elif not self.skip and (tag in _HEADING_TAGS or tag in _BLOCK_TAGS or tag == "li"):
+                    self.out.append("\n"); self.prefix = ""
+
+            def handle_data(self, data):
+                if self.in_title:
+                    s = data.strip()
+                    if s:
+                        self.title.append(s)
+                elif not self.skip:
+                    s = _norm_ws(data)
+                    if s:
+                        pfx = self.prefix
+                        if pfx:
+                            self.out.append(pfx + s)
+                            self.prefix = ""
+                        else:
+                            self.out.append(s)
+
+        _PARSER_CLS = _P
+    return _PARSER_CLS
+
+
 def html_to_text(html):
-    from html.parser import HTMLParser
-
-    class _P(HTMLParser):
-        SKIP = frozenset(("script", "style", "noscript", "svg", "nav", "footer", "header", "form", "aside", "iframe", "button"))
-        BLOCKS = frozenset(("p", "div", "section", "article", "br", "tr", "pre", "blockquote"))
-        HEADINGS = {"h1": "# ", "h2": "## ", "h3": "### ", "h4": "#### "}
-
-        def __init__(self):
-            super().__init__()
-            self.out, self.title, self.skip, self.in_title, self.prefix = [], [], 0, False, ""
-
-        def handle_starttag(self, tag, _attrs):
-            if tag == "title":
-                self.in_title = True
-            elif tag in self.SKIP:
-                self.skip += 1
-            elif not self.skip:
-                if tag in self.HEADINGS:
-                    self.out.append("\n"); self.prefix = self.HEADINGS[tag]
-                elif tag == "li":
-                    self.out.append("\n"); self.prefix = "- "
-                elif tag in self.BLOCKS:
-                    self.out.append("\n")
-
-        def handle_endtag(self, tag):
-            if tag == "title":
-                self.in_title = False
-            elif tag in self.SKIP and self.skip:
-                self.skip -= 1
-            elif not self.skip and (tag in self.HEADINGS or tag in self.BLOCKS or tag == "li"):
-                self.out.append("\n"); self.prefix = ""
-
-        def handle_data(self, data):
-            if self.in_title:
-                if (s := data.strip()):
-                    self.title.append(s)
-            elif not self.skip and (s := _WS_RE.sub(" ", data).strip()):
-                self.out.append(self.prefix + s if self.prefix else s)
-                self.prefix = ""
-
-    p = _P(); p.feed(html)
+    if "<script" in html or "<style" in html or "<svg" in html or "<SCRIPT" in html or "<STYLE" in html:
+        html = _BIG_SKIP_RE.sub("", html)
+    p = _get_parser_cls()()
+    p.feed(html)
     lines = []
+    append = lines.append
+    prev_blank = True
     for c in p.out:
         if c == "\n":
-            if lines and lines[-1]:
-                lines.append("")
+            if not prev_blank:
+                append("")
+                prev_blank = True
         else:
-            lines.append(c)
+            append(c)
+            prev_blank = False
+    if lines and not lines[-1]:
+        lines.pop()
     text = "\n".join(lines).strip()
+    if not p.title:
+        return text
     title = " ".join(p.title).strip()
-    return f"# {title}\n\n{text}" if (title and not text.startswith("#") and text) else (f"# {title}" if (title and not text.startswith("#")) else text)
+    if not title or text.startswith("#"):
+        return text
+    return f"# {title}\n\n{text}" if text else f"# {title}"
 
 
 def _detect_encoding(ctype, raw_enc, data):
@@ -290,26 +329,45 @@ def _extract_keywords(query):
 
 def _clean_text_lines(text):
     seen, out = set(), []
+    append = out.append
+    junk = _JUNK_SUBSTRS
+    cut = _CUT_HEADINGS
+    prev_blank = True
     for raw in text.splitlines():
-        line = _WS_RE.sub(" ", _CITE_RE.sub("", raw)).strip()
+        if "[" in raw:
+            raw = _CITE_RE.sub("", raw)
+        line = _norm_ws(raw)
         if not line:
-            if out and out[-1]:
-                out.append("")
+            if not prev_blank:
+                append("")
+                prev_blank = True
             continue
+        is_head = line[0] == "#"
         low = line.lower()
-        if line.startswith("#"):
-            heading = low.lstrip("# ").strip()
-            if heading in _CUT_HEADINGS:
+        if is_head:
+            if low.lstrip("# ").strip() in cut:
                 break
-        if any(j in low for j in _JUNK_SUBSTRS):
+        else:
+            if low in seen:
+                continue
+        if any(j in low for j in junk):
             continue
         if len(line) < 4 and not any(ch.isalnum() for ch in line):
             continue
-        if low in seen and not line.startswith("#"):
-            continue
-        seen.add(low)
-        out.append(line)
+        if not is_head:
+            seen.add(low)
+        append(line)
+        prev_blank = False
     return out
+
+
+def _count_nums_capped(low: str, cap: int) -> int:
+    n = 0
+    for _ in _NUM_RE.finditer(low):
+        n += 1
+        if n >= cap:
+            return cap
+    return n
 
 
 def compress_text(text, query="", max_chars=1100):
@@ -319,60 +377,67 @@ def compress_text(text, query="", max_chars=1100):
     lines = _clean_text_lines(text)
     if not lines:
         return ""
-    # Kısa parçalara (başlık + paragraf) böl
-    chunks, cur_head, buf = [], "", []
+    # Kısa parçalara (başlık + paragraf) böl — O(n) tek geçiş
+    chunks, cur_head, buf, buf_len = [], "", [], 0
 
     def _flush():
+        nonlocal buf_len
         if not buf:
             return
         body = " ".join(buf).strip()
         if len(body) >= 20:
             chunks.append((cur_head, body))
         buf.clear()
+        buf_len = 0
 
     for ln in lines:
         if not ln:
             _flush()
-        elif ln.startswith("#"):
+        elif ln[0] == "#":
             _flush()
             cur_head = ln.lstrip("# ").strip()[:80]
         else:
-            if buf and sum(len(x) for x in buf) + len(ln) > 360:
+            if buf and buf_len + len(ln) > 360:
                 _flush()
             buf.append(ln)
+            buf_len += len(ln) + 1
     _flush()
 
     if not chunks:
         return "\n".join(lines)[:max_chars].strip()
 
     keywords = _extract_keywords(query)
-    wants_num = bool(re.search(r"\b(kaç|ne kadar|max|min|hız|mhz|ghz|fiyat|sürüm|version|how|much|many|fast|speed)\b", query or "", re.I))
+    wants_num = bool(keywords and _WANTS_NUM_RE.search(query))
 
-    def _score(idx, head, body):
-        low = f"{head} {body}".lower()
-        s = 0.0
+    # Başlık lowercase önbelleği + list tahsissiz sayı sayımı
+    head_low_cache = {}
+    scored = []
+    for idx, (h, b) in enumerate(chunks):
+        h_low = head_low_cache.get(h)
+        if h_low is None:
+            h_low = h.lower()
+            head_low_cache[h] = h_low
+        b_low = b.lower()
+        s = 2.2 if idx == 0 else 0.0
         for kw in keywords:
-            cnt = low.count(kw)
-            if cnt:
-                s += 3.0 + min(cnt, 4) * 0.8
-                if kw in head.lower():
-                    s += 1.5
-        if keywords and wants_num:
-            s += min(len(_NUM_RE.findall(low)), 5) * 0.9
+            cnt = b_low.count(kw)
+            in_h = kw in h_low
+            if cnt or in_h:
+                s += 3.0 + min(cnt + (1 if in_h else 0), 4) * 0.8 + (1.5 if in_h else 0.0)
+        if wants_num:
+            s += _count_nums_capped(b_low, 5) * 0.9
         elif not keywords:
-            s += min(len(_NUM_RE.findall(low)), 3) * 0.3
-        if idx == 0:
-            s += 2.2  # giriş paragrafı bonusu
-        if body.count(" - ") >= 5 or body.count("|") >= 5:
-            s -= 1.2  # yoğun link/tablo listesi cezası
-        if len(body) < 45:
+            s += _count_nums_capped(b_low, 3) * 0.3
+        if b.count(" - ") >= 5 or b.count("|") >= 5:
+            s -= 1.2
+        if len(b) < 45:
             s -= 0.8
-        return s
+        scored.append((s, idx, h, b))
 
-    scored = [(_score(i, h, b), i, h, b) for i, (h, b) in enumerate(chunks)]
     # En yüksek puanlıları seç, orijinal okuma sırasında birleştir
     picked, used, last_head = [], 0, ""
-    for _sc, idx, h, b in sorted(scored, key=lambda x: (-x[0], x[1])):
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    for _sc, idx, h, b in scored:
         add = len(b) + (len(h) + 5 if h and h != last_head else 0) + 1
         if picked and used + add > max_chars:
             continue
@@ -381,17 +446,18 @@ def compress_text(text, query="", max_chars=1100):
             add = len(b)
         picked.append((idx, h, b))
         used += add
+        last_head = h
         if used >= max_chars - 60:
             break
 
+    picked.sort(key=lambda x: x[0])
     out, prev_h = [], ""
-    for _idx, h, b in sorted(picked, key=lambda x: x[0]):
+    for _idx, h, b in picked:
         if h and h != prev_h:
             out.append(f"## {h}")
             prev_h = h
         out.append(b)
-    result = "\n".join(out).strip()
-    return result[:max_chars].strip()
+    return "\n".join(out)[:max_chars].strip()
 
 
 def fetch_many(urls, limit=3, per_page_chars=1100, query=""):

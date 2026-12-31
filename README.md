@@ -7,7 +7,7 @@ Hızlı, kompakt, çapraz platform (**Windows / macOS / Linux**) terminal kodlam
 Yerel modeller (**LM Studio**, **Ollama**, **`llama.cpp`**, **`koboldcpp`**) ve bulut API'ler (**Anthropic Claude**, **OpenAI**, **OpenRouter**, **Google Gemini**, herhangi bir OpenAI-uyumlu uç nokta) ile çalışır. Harici arama API anahtarı **istemez**.
 
 ## Neden kalfa?
-- **Çok hızlı açılış:** Lazy import sayesinde `import kalfa` **~29 ms**, soğuk CLI **`--version` ~79 ms**.
+- **Çok hızlı açılış:** Lazy import + lazy regex sayesinde `import kalfa` **~16 ms**, soğuk CLI **`--version` ~72 ms** (ilk sürüme göre ~43× hızlı import).
 - **Az token, yüksek hız:**
   - `outline_file` (Python `ast` + regex iskelet), dizin/dosya gruplamalı `list_files` / `search`,
   - `compress_shell_output` (test/build loglarında ANSI temizliği ve hata odaklama),

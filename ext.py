@@ -36,11 +36,32 @@ MCP_PRESETS = {
 }
 
 
+_HOOKS_CACHE: dict[str, tuple[tuple, dict]] = {}
+_SKILLS_CACHE: dict[str, tuple[tuple, dict]] = {}
+_CMDS_CACHE: dict[str, tuple[tuple, dict]] = {}
+
+
+def _stat_sig(paths):
+    sig = []
+    for p in paths:
+        try:
+            st = p.stat()
+            sig.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((str(p), 0, 0))
+    return tuple(sig)
+
+
 # ---------------- Hooks ----------------
 def load_hooks(root: Path) -> dict[str, list[dict]]:
-    """~/.kalfa/hooks.json ve <proje>/.kalfa/hooks.json içindeki hook'ları birleştir."""
+    """~/.kalfa/hooks.json ve <proje>/.kalfa/hooks.json içindeki hook'ları birleştir (mtime önbellekli)."""
+    paths = (HOME / "hooks.json", root / ".kalfa" / "hooks.json")
+    sig = _stat_sig(paths)
+    key = str(root)
+    if (hit := _HOOKS_CACHE.get(key)) and hit[0] == sig:
+        return hit[1]
     merged: dict[str, list[dict]] = {}
-    for p in (HOME / "hooks.json", root / ".kalfa" / "hooks.json"):
+    for p in paths:
         if not p.is_file():
             continue
         try:
@@ -60,6 +81,7 @@ def load_hooks(root: Path) -> dict[str, list[dict]]:
                         "command": str(item["command"]).strip(),
                         "match": str(item.get("match") or "").strip(),
                     })
+    _HOOKS_CACHE[key] = (sig, merged)
     return merged
 
 
@@ -126,34 +148,48 @@ def _parse_frontmatter(text: str, fallback_name: str) -> tuple[str, str, str]:
 
 
 def discover_skills(root: Path) -> dict[str, dict]:
-    """~/.kalfa/skills/*/SKILL.md ve <proje>/.kalfa/skills/*/SKILL.md dosyalarını tara."""
+    """~/.kalfa/skills/*/SKILL.md ve <proje>/.kalfa/skills/*/SKILL.md dosyalarını tara (mtime önbellekli)."""
+    bases = (HOME / "skills", root / ".kalfa" / "skills")
+    files = []
+    for base in bases:
+        if base.is_dir():
+            files.extend(sorted(base.glob("*/SKILL.md")))
+    sig = _stat_sig(files)
+    key = str(root)
+    if (hit := _SKILLS_CACHE.get(key)) and hit[0] == sig:
+        return hit[1]
     skills = {}
-    for base in (HOME / "skills", root / ".kalfa" / "skills"):
-        if not base.is_dir():
+    for p in files:
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError:
             continue
-        for p in sorted(base.glob("*/SKILL.md")):
-            try:
-                raw = p.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            name, desc, body = _parse_frontmatter(raw, p.parent.name)
-            skills[name.lower()] = {"name": name, "description": desc, "path": str(p), "body": body}
+        name, desc, body = _parse_frontmatter(raw, p.parent.name)
+        skills[name.lower()] = {"name": name, "description": desc, "path": str(p), "body": body}
+    _SKILLS_CACHE[key] = (sig, skills)
     return skills
 
 
 def discover_custom_commands(root: Path) -> dict[str, dict]:
-    """~/.kalfa/commands/*.md ve <proje>/.kalfa/commands/*.md dosyalarını tara."""
+    """~/.kalfa/commands/*.md ve <proje>/.kalfa/commands/*.md dosyalarını tara (mtime önbellekli)."""
+    bases = (HOME / "commands", root / ".kalfa" / "commands")
+    files = []
+    for base in bases:
+        if base.is_dir():
+            files.extend(sorted(base.glob("*.md")))
+    sig = _stat_sig(files)
+    key = str(root)
+    if (hit := _CMDS_CACHE.get(key)) and hit[0] == sig:
+        return hit[1]
     cmds = {}
-    for base in (HOME / "commands", root / ".kalfa" / "commands"):
-        if not base.is_dir():
+    for p in files:
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError:
             continue
-        for p in sorted(base.glob("*.md")):
-            try:
-                raw = p.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            name, desc, body = _parse_frontmatter(raw, p.stem)
-            cmds["/" + p.stem.lower()] = {"name": p.stem, "description": desc, "path": str(p), "body": body}
+        name, desc, body = _parse_frontmatter(raw, p.stem)
+        cmds["/" + p.stem.lower()] = {"name": p.stem, "description": desc, "path": str(p), "body": body}
+    _CMDS_CACHE[key] = (sig, cmds)
     return cmds
 
 

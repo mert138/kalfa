@@ -2,6 +2,15 @@
 
 All notable changes to **kalfa** are documented here.
 
+## [1.1.0] — 2027-01-01
+- **Deep performance optimization pass** across startup, file scanning, search, outline, and web compression (zero feature loss):
+  - Lazy stdlib imports (`argparse`, `difflib`, `datetime`, `fnmatch`, `shutil`, `subprocess`) + lazy regex compilation (`_rx()`) + fast `-v`/`--version` path: `import kalfa` **29.2 ms → ~16 ms** (~43× faster than v0.3.0's 670 ms), cold CLI `--version` **93.9 ms → ~72 ms**.
+  - Stat-keyed `(mtime_ns, size)` caches for `outline_file`, file text + cached lowercase search (`search` **82.7 ms → ~32 ms**), `list_files` (**37.4 ms → ~5.3 ms**), `load_project_instructions`, `ext.py` hooks/skills/commands, and `turbo._probe_llama_flags`.
+  - Fast `_fmt_py_args` replacing `ast.unparse`, regex fallback for huge (>160 KB) Python files, and single-`stat()` checks in `read_file`/`outline_file`.
+  - String prefix slicing in `os.scandir` instead of per-entry `Path.relative_to().as_posix()`.
+  - Hoisted HTML parser class, conditional `<script>/<style>/<svg>` pre-strip, precompiled `_WANTS_NUM_RE`, O(n) chunking, and allocation-free number counting in `web.py` (`compress_text` **85.5 ms → ~14.6 ms**, **5.9× faster**).
+- **Tests**: **62 passing tests** (added cache invalidation & HTML fast-strip tests).
+
 ## [1.0.0] — 2027-01-01
 - **Upgraded `delegate` subagent**: Supports both `research` (parallel-safe) and `edit` modes, configurable `max_steps` (1–30), and optional `model` override.
 - **Interactive `/plan` approval flow**: Approve (`e`), cancel (`h`), or refine with notes (`d`) right after plan generation.

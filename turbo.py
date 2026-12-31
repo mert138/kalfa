@@ -64,7 +64,7 @@ def _http():
     return httpx.Client(
         timeout=httpx.Timeout(60, connect=10),
         follow_redirects=True,
-        headers={"User-Agent": "kalfa/0.7.1 (https://github.com/mert138/kalfa)"},
+        headers={"User-Agent": "kalfa/1.1.0 (https://github.com/mert138/kalfa)"},
     )
 
 
@@ -340,13 +340,24 @@ def find_free_port(preferred: int = 8080) -> int:
     return preferred
 
 
+_FLAGS_CACHE: dict[tuple[str, int], set[str]] = {}
+
+
 def _probe_llama_flags(exe: Path) -> set[str]:
+    try:
+        key = (str(exe), exe.stat().st_mtime_ns)
+    except OSError:
+        key = (str(exe), 0)
+    if key in _FLAGS_CACHE:
+        return _FLAGS_CACHE[key]
     try:
         p = subprocess.run([str(exe), "--help"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
         out = (p.stdout or "") + (p.stderr or "")
-        return {f for f in ("--fit", "-fa", "--flash-attn", "--cache-type-k", "--cache-type-v", "--jinja", "--no-webui") if f in out}
+        flags = {f for f in ("--fit", "-fa", "--flash-attn", "--cache-type-k", "--cache-type-v", "--jinja", "--no-webui") if f in out}
     except (OSError, subprocess.SubprocessError):
-        return set()
+        flags = set()
+    _FLAGS_CACHE[key] = flags
+    return flags
 
 
 def build_engine_command(engine_info: dict, gguf_path: Path, port: int, ctx: int = 16000) -> list[str]:
