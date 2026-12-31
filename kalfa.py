@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 HOME = Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa"))
 CONFIG, SESSIONS_DIR = HOME / "config.json", HOME / "sessions"
 ACCENT = "#ff9f43"
@@ -1549,6 +1549,15 @@ def main(argv=None):
 
     import atexit
     atexit.register(_stop_turbo)
+    if cfg.get("engine_id") and cfg.get("gguf_path"):
+        try:
+            from turbo import ensure_managed_engine
+            global _TURBO_PROC
+            proc, cfg = ensure_managed_engine(cfg, _console())
+            if proc is not None:
+                _TURBO_PROC = proc
+        except Exception as e:
+            _console().print(f"[yellow]Yönetilen motor başlatılamadı:[/] {_escape(e)}")
     if args.prompt:
         try:
             run_task(cfg, ws, messages, expand_at_files(" ".join(args.prompt), ws))

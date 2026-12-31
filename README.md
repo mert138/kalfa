@@ -20,7 +20,8 @@ Araç kullanabilen (tool calling) bir model seç. Yerel modellerde context uzunl
 - **Güvenlik**: `.gitignore` uyumu, hassas dosya koruması (`.env`, `.pem`, `.key`), tehlikeli komut engeli/zorunlu onayı, SSRF korumalı `web_fetch` ve web içeriği sonrası otomatik onay sıfırlama.
 - **Çoklu `/undo` ve `/diff`**: Dosya ve boş klasör değişiklikleri için çok adımlı geri alma.
 - **Oturum yönetimi**: `/save [ad]`, `/load <ad>`, `/sessions`.
-- **Yerel model hızlandırma & kıyas (`/hizlandir`)**: Kurulumda veya istediğin zaman `ggml-org/llama.cpp` / `LostRuins/koboldcpp` kurar, yerel `.gguf` modellerini otomatik bulur ve LM Studio ile **aynı promptta** (TTFT, tok/s, toplam süre) canlı kıyas yapar.
+- **Yerel model hızlandırma & kıyas (`/hizlandir`)**: Kurulumda veya istediğin zaman `ggml-org/llama.cpp` / `LostRuins/koboldcpp` kurar, yerel `.gguf` modellerini otomatik bulur ve LM Studio ile **aynı promptta** (TTFT, tok/s, toplam süre) canlı kıyas yapar. Seçilen motor sonraki `kalfa` açılışlarında otomatik başlatılır.
+  - *Gerçek ölçüm (RTX 4060 8 GB, `Qwen4-35B-A3B-Q4_K_M.gguf`):* LM Studio **11.5 tok/s** (13.87 sn) → `llama.cpp b13876 (CUDA 13.5)` **29.8 tok/s** (7.23 sn) — **2.59× daha hızlı!**
 - **Kısayollar**: `@dosya.py` (prompta dosya ekle, Tab ile tamamla) ve `!komut` (model harcamadan direkt komut çalıştır).
 - **Tek seferlik (headless) mod**: `kalfa "README dosyasını özetle"` veya `kalfa --cwd . --yes "..."`.
 

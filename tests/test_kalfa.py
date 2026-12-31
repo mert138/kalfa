@@ -531,3 +531,28 @@ def test_turbo_safe_extract_zip_blocks_traversal(tmp_path):
     dest.mkdir()
     with pytest.raises(ValueError, match="Güvensiz"):
         turbo._safe_extract_zip(zp, dest)
+
+
+def test_turbo_benchmark_counts_reasoning_tokens_for_ttft():
+    import turbo
+    sse_lines = [
+        'data: {"choices":[{"delta":{"reasoning_content":"Thinking..."}}]}',
+        'data: {"choices":[{"delta":{"reasoning_content":" more."}}]}',
+        'data: {"choices":[],"usage":{"completion_tokens":10},"timings":{"prompt_ms":120.5,"predicted_per_second":30.0}}',
+        'data: [DONE]',
+    ]
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.iter_lines.return_value = iter(sse_lines)
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.__exit__.return_value = False
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_resp
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+
+    with patch.object(turbo, "_http", return_value=fake_client):
+        res = turbo.benchmark_url("http://127.0.0.1:8080/v1", "qwen4")
+    assert res["exact"] is True
+    assert res["tps"] == 30.0
+    assert res["ttft_ms"] < 1000

@@ -64,7 +64,7 @@ def _http():
     return httpx.Client(
         timeout=httpx.Timeout(60, connect=10),
         follow_redirects=True,
-        headers={"User-Agent": "kalfa/0.7.0 (https://github.com/mert138/kalfa)"},
+        headers={"User-Agent": "kalfa/0.7.1 (https://github.com/mert138/kalfa)"},
     )
 
 
@@ -462,14 +462,18 @@ def benchmark_url(base_url: str, model: str, api_key: str = "", prompt: str = DE
                     obj = json.loads(data)
                 except ValueError:
                     continue
-                if isinstance(obj.get("timings"), dict) and obj["timings"].get("predicted_per_second"):
-                    reported_tps = float(obj["timings"]["predicted_per_second"])
+                if isinstance(obj.get("timings"), dict):
+                    if obj["timings"].get("predicted_per_second"):
+                        reported_tps = float(obj["timings"]["predicted_per_second"])
+                    if obj["timings"].get("prompt_ms") and first_tok_t is None:
+                        first_tok_t = t0 + (float(obj["timings"]["prompt_ms"]) / 1000.0)
                 if isinstance(obj.get("usage"), dict) and obj["usage"].get("completion_tokens"):
                     usage_tokens = int(obj["usage"]["completion_tokens"])
                 choices = obj.get("choices") or ()
                 if not choices:
                     continue
-                piece = (choices[0].get("delta") or {}).get("content") or ""
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning") or ""
                 if piece:
                     if first_tok_t is None:
                         first_tok_t = time.perf_counter()
@@ -533,10 +537,40 @@ def render_benchmark_table(console, left_name: str, left_res: dict, right_name: 
             console.print("[dim]İki motor bu testte neredeyse aynı hızda.[/]")
 
 
+def ensure_managed_engine(cfg: dict, console):
+    """Config'de yönetilen bir turbo motor (llama.cpp/koboldcpp) varsa ve kapalıysa otomatik başlatır."""
+    eng_id = cfg.get("engine_id")
+    gguf_str = cfg.get("gguf_path")
+    if not eng_id or not gguf_str:
+        return None, cfg
+    gguf = Path(gguf_str)
+    if not gguf.is_file():
+        return None, cfg
+    state = load_state()
+    info = state.get(eng_id)
+    if not info or not Path(info.get("binary", "")).is_file():
+        return None, cfg
+    base_url = str(cfg.get("base_url") or "").rstrip("/")
+    # Zaten çalışıyorsa dokunma
+    try:
+        with _http() as client:
+            if client.get(f"{base_url}/models", timeout=1.5).status_code == 200:
+                return None, cfg
+    except Exception:
+        pass
+    m = re.search(r":(\d+)", base_url)
+    port = int(m.group(1)) if m else 8080
+    ctx = int(cfg.get("context_length") or 16000)
+    with console.status(f"{eng_id} başlatılıyor ({gguf.name})..."):
+        proc, new_url, new_model = start_engine(info, gguf, port=port, ctx=ctx)
+    updated = {**cfg, "base_url": new_url, "model": new_model}
+    return proc, updated
+
+
 def interactive_turbo_flow(prompt_fn, console, current_cfg: dict | None = None, lm_studio_url: str = "http://localhost:1234/v1") -> dict | None:
     """Kurulumda veya /hizlandir ile çalışan interaktif motor kurulum + kıyas akışı."""
     hw = detect_hardware()
-    gpu_info = f"{hw['gpu']} ({hw['vram_mb'] // 1024} GB VRAM)" if hw.get("gpu") else f"CPU / {hw['os']} {hw['arch']}"
+    gpu_info = f"{hw['gpu']} ({round(hw['vram_mb'] / 1024)} GB VRAM)" if hw.get("gpu") else f"CPU / {hw['os']} {hw['arch']}"
     console.print(f"\n[bold {ACCENT}]Algılanan donanım:[/] {gpu_info}")
     render_repos_table(console)
 
