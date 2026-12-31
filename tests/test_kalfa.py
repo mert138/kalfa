@@ -634,3 +634,213 @@ def test_mcp_stdio_roundtrip(tmp_path):
         assert mgr.call("mcp__demo__ping", {"msg": "selam"}) == "pong:selam"
     finally:
         mgr.close_all()
+
+
+def test_claude_md_and_skills_index_in_system_prompt(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text("Follow repository conventions strictly.", encoding="utf-8")
+    sk_dir = tmp_path / ".kalfa" / "skills" / "refactor"
+    sk_dir.mkdir(parents=True)
+    (sk_dir / "SKILL.md").write_text(
+        "---\nname: refactor\ndescription: Safe refactoring checklist\n---\nAlways run tests first.",
+        encoding="utf-8",
+    )
+    sys_msg = kalfa.system_prompt(tmp_path)
+    assert "CLAUDE.md" in sys_msg["content"]
+    assert "Follow repository conventions strictly." in sys_msg["content"]
+    assert "refactor" in sys_msg["content"]
+    assert "Safe refactoring checklist" in sys_msg["content"]
+
+
+def test_hooks_pre_tool_block_and_post_edit(tmp_path):
+    import sys
+    import ext
+    kdir = tmp_path / ".kalfa"
+    kdir.mkdir()
+    block_cmd = f'"{sys.executable}" -c "import sys; sys.stderr.write(\'no rm\'); sys.exit(2)"'
+    ok_cmd = f'"{sys.executable}" -c "import os; print(\'edited:\' + os.environ.get(\'KALFA_PATH\', \'\'))"'
+    (kdir / "hooks.json").write_text(
+        json.dumps({
+            "pre_tool": [{"command": block_cmd, "match": "run_command"}],
+            "post_edit": [{"command": ok_cmd}],
+        }),
+        encoding="utf-8",
+    )
+    hooks = ext.load_hooks(tmp_path)
+    allowed, msg = ext.run_hooks(hooks, "pre_tool", tmp_path, tool_name="run_command", path_hint="rm x")
+    assert not allowed and "Blocked by pre_tool hook" in msg
+
+    allowed2, _ = ext.run_hooks(hooks, "pre_tool", tmp_path, tool_name="read_file", path_hint="a.py")
+    assert allowed2 is True
+
+    allowed3, msg3 = ext.run_hooks(hooks, "post_edit", tmp_path, tool_name="edit_file", path_hint="app.py")
+    assert allowed3 and "edited:app.py" in msg3
+
+
+def test_custom_commands_and_arguments_expansion(tmp_path):
+    import ext
+    cdir = tmp_path / ".kalfa" / "commands"
+    cdir.mkdir(parents=True)
+    (cdir / "incele.md").write_text(
+        "---\ndescription: Code review\n---\nReview this target carefully: $ARGUMENTS",
+        encoding="utf-8",
+    )
+    cmds = ext.discover_custom_commands(tmp_path)
+    assert "/incele" in cmds
+    assert ext.expand_custom_command(cmds["/incele"], "auth.py") == "Review this target carefully: auth.py"
+
+
+def test_load_skill_tool_execution(tmp_path):
+    sk_dir = tmp_path / ".kalfa" / "skills" / "demo"
+    sk_dir.mkdir(parents=True)
+    (sk_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo skill\n---\nStep 1: check logs.", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+    call = {"id": "c1", "function": {"name": "load_skill", "arguments": '{"name": "demo"}'}}
+    res = kalfa._exec_tool_call({}, ws, call, False, kalfa._console())
+    assert "Step 1: check logs." in res["content"]
+
+
+def test_delegate_subagent_isolates_context_and_blocks_nesting(tmp_path):
+    (tmp_path / "note.txt").write_text("secret answer 42", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+    seen_tools = []
+
+    def fake_chat(_cfg, msgs, tools=None, stream_output=True):
+        seen_tools.append([t["function"]["name"] for t in (tools or [])])
+        if len(seen_tools) == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "note.txt"}'}}],
+            }
+        return {"role": "assistant", "content": "Found answer 42 in note.txt"}
+
+    cfg = {"base_url": "http://localhost:1234/v1", "model": "m", "api_key": "", "context_length": 16000}
+    call = {"id": "d1", "function": {"name": "delegate", "arguments": '{"task": "find answer"}'}}
+    with patch.object(kalfa, "chat", side_effect=fake_chat):
+        res = kalfa._exec_tool_call(cfg, ws, call, False, kalfa._console())
+    assert "answer 42" in res["content"]
+    assert "delegate" not in seen_tools[0]
+    assert "edit_file" not in seen_tools[0]
+
+
+def test_anthropic_auth_and_payload_translation():
+    cfg = {"base_url": "https://api.anthropic.com/v1", "api_key": "sk-ant-test", "model": "claude-sonnet-4"}
+    assert kalfa._is_anthropic(cfg)
+    assert kalfa.default_ctx_for(cfg["base_url"]) == 200000
+    hdrs = kalfa.auth(cfg)
+    assert hdrs["x-api-key"] == "sk-ant-test"
+    assert hdrs["anthropic-version"] == "2023-06-01"
+
+    msgs = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Checking", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.py"}'}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "1| pass"},
+    ]
+    payload = kalfa._to_anthropic_payload(cfg, msgs, tools=kalfa.READ_ONLY_TOOL_DEFS[:1])
+    assert payload["system"] == "Be brief."
+    assert payload["tools"][0]["input_schema"]["type"] == "object"
+    assert payload["messages"][1]["content"][1]["type"] == "tool_use"
+    assert payload["messages"][2]["content"][0]["type"] == "tool_result"
+
+
+def test_anthropic_chat_streaming_text_and_tool_use():
+    sse_lines = [
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Merhaba "}}',
+        'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"git_status"}}',
+        'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}',
+    ]
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.iter_lines.return_value = iter(sse_lines)
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.__exit__.return_value = False
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_resp
+
+    cfg = {"base_url": "https://api.anthropic.com/v1", "api_key": "sk-ant", "model": "claude-sonnet-4"}
+    with patch.object(kalfa, "_http", return_value=fake_client):
+        msg = kalfa.chat(cfg, [{"role": "user", "content": "status"}], tools=kalfa.READ_ONLY_TOOL_DEFS, stream_output=False)
+    assert msg["content"] == "Merhaba"
+    assert msg["tool_calls"][0]["id"] == "toolu_1"
+    assert msg["tool_calls"][0]["function"]["name"] == "git_status"
+
+
+def test_add_mcp_preset_creates_valid_json(tmp_path):
+    import ext
+    p = ext.add_mcp_preset(tmp_path, "filesystem")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert "filesystem" in data["mcpServers"]
+    assert data["mcpServers"]["filesystem"]["command"] == "npx"
+    with pytest.raises(ValueError, match="Bilinmeyen"):
+        ext.add_mcp_preset(tmp_path, "nonexistent")
+
+
+def test_multi_edit_preserves_crlf(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws.always = True
+    f = tmp_path / "win.txt"
+    f.write_bytes(b"line1\r\nline2\r\n")
+    ws.start_turn()
+    res = ws.run("multi_edit", {"edits": [{"path": "win.txt", "old": "line1", "new": "LINE1"}]})
+    ws.commit_turn()
+    assert res.startswith("OK")
+    assert f.read_bytes() == b"LINE1\r\nline2\r\n"
+
+
+def test_sessions_save_load_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(kalfa, "SESSIONS_DIR", tmp_path / "sessions")
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}]
+    p = kalfa.save_session("test oturum", msgs, {"model": "m"})
+    assert p.is_file()
+    assert kalfa.load_session("test oturum") == msgs
+    assert len(kalfa.list_sessions()) == 1
+
+
+def test_expand_at_files_attaches_numbered_content(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    (tmp_path / "foo.py").write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+    out = kalfa.expand_at_files("İncele @foo.py", ws)
+    assert "--- @foo.py ---" in out
+    assert "1| alpha = 1" in out
+
+
+def test_cli_help_handles_ascii_cp1252_locale():
+    import os
+    import subprocess
+    import sys
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    p = subprocess.run([sys.executable, "-m", "kalfa", "--help"], env=env, capture_output=True)
+    assert p.returncode == 0
+    assert b"usage: kalfa" in p.stdout
+
+
+def test_is_local_url_and_default_contexts():
+    assert kalfa.is_local_url("http://127.0.0.1:8080/v1")
+    assert not kalfa.is_local_url("https://api.openai.com/v1")
+    assert kalfa.default_ctx_for("https://api.openai.com/v1") == 128000
+    assert kalfa.default_ctx_for("https://api.anthropic.com/v1") == 200000
+
+
+def test_compact_history_summarizes_and_shrinks(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    msgs = [
+        kalfa.system_prompt(tmp_path),
+        {"role": "user", "content": "u1 " * 200},
+        {"role": "assistant", "content": "a1 " * 200},
+        {"role": "user", "content": "u2 " * 200},
+    ]
+    cfg = {"base_url": "http://localhost:1234/v1", "model": "m", "api_key": ""}
+    with patch.object(kalfa, "chat", return_value={"role": "assistant", "content": "- done"}):
+        compacted = kalfa.compact_history(cfg, ws, msgs)
+    assert len(compacted) == 2
+    assert "Önceki sohbet özeti" in compacted[1]["content"]
+
+
+def test_workspace_git_status_and_diff_graceful_without_git(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    ws._has_git = False
+    code, msg = ws.git("status")
+    assert code == 1 and "not installed" in msg

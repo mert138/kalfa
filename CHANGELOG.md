@@ -2,6 +2,16 @@
 
 All notable changes to **kalfa** are documented here.
 
+## [0.9.0] — 2027-01-01
+- **Native Anthropic Claude API**: Direct Messages API streaming (`x-api-key`, `anthropic-version: 2023-06-01`, `tool_use` / `tool_result` translation, `200000` default context).
+- **Subagent (`delegate`)**: Isolated read-only child loop (max 10 steps) returning only a compact summary to keep parent context lean.
+- **Hooks (`ext.py`)**: `.kalfa/hooks.json` & `~/.kalfa/hooks.json` supporting `pre_tool` (blocking), `post_tool`, `post_edit`, `on_stop` + `/hooks` command.
+- **Skills & custom commands**: On-demand `.kalfa/skills/*/SKILL.md` (`load_skill` tool) and `.kalfa/commands/*.md` (`$ARGUMENTS` expansion) + `/skills` command.
+- **`CLAUDE.md` compatibility**: Automatically loaded alongside `KALFA.md` and `AGENTS.md`.
+- **One-command MCP presets**: `/mcp add <preset>` (`filesystem`, `memory`, `fetch`, `git`, `github`, `sqlite`).
+- **Cross-platform encoding fix**: Reconfigure stdout/stderr to UTF-8 in `main()` (fixes `kalfa --help` on `cp1252` Windows locales caught by CI).
+- **Expanded test suite**: 37 → **52 passing tests**.
+
 ## [0.8.0] — 2027-01-01
 - **Stdio MCP client (`mcp_client.py`)**: Zero-dependency support for `mcpServers` via `~/.kalfa/mcp.json` or `.kalfa/mcp.json` with `/mcp` status/reload command.
 - **Atomic `multi_edit` tool**: Apply edits across one or multiple files in a single user-approved diff and rollbackable undo step.

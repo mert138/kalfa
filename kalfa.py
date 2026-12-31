@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 HOME = Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa"))
 CONFIG, SESSIONS_DIR = HOME / "config.json", HOME / "sessions"
 ACCENT = "#ff9f43"
@@ -58,17 +58,19 @@ PROVIDERS = {
     "3": ("OpenAI (API anahtarı)", "https://api.openai.com/v1", True),
     "4": ("OpenRouter (API anahtarı)", "https://openrouter.ai/api/v1", True),
     "5": ("Google Gemini (OpenAI uyumlu)", "https://generativelanguage.googleapis.com/v1beta/openai", True),
-    "6": ("Başka (OpenAI uyumlu adres)", "", True),
+    "6": ("Anthropic Claude (API anahtarı)", "https://api.anthropic.com/v1", True),
+    "7": ("Başka (OpenAI uyumlu adres)", "", True),
 }
 COMMAND_NAMES = (
-    "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/mcp", "/init", "/model", "/setup",
-    "/test", "/diff", "/undo", "/compact", "/context", "/ctx", "/save", "/load",
-    "/sessions", "/izin", "/clear", "/help", "/exit",
+    "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/mcp", "/hooks", "/skills",
+    "/init", "/model", "/setup", "/test", "/diff", "/undo", "/compact", "/context",
+    "/ctx", "/save", "/load", "/sessions", "/izin", "/clear", "/help", "/exit",
 )
 READ_ONLY_TOOLS = frozenset((
     "list_files", "read_file", "outline_file", "glob_files", "search",
-    "git_status", "git_diff", "web_search", "web_fetch", "todo_write",
+    "git_status", "git_diff", "web_search", "web_fetch", "todo_write", "load_skill", "delegate",
 ))
+_EDIT_TOOLS = frozenset(("edit_file", "multi_edit", "write_file", "append_file"))
 _PARALLEL_SAFE = frozenset(("list_files", "glob_files", "outline_file", "search", "git_status", "git_diff"))
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _ERR_LINE_RE = re.compile(
@@ -198,7 +200,15 @@ def is_local_url(url):
     return any(h in low for h in LOCAL_HOSTS)
 
 
+def _is_anthropic(cfg_or_url) -> bool:
+    url = cfg_or_url.get("base_url", "") if isinstance(cfg_or_url, dict) else str(cfg_or_url or "")
+    kind = cfg_or_url.get("api_kind", "") if isinstance(cfg_or_url, dict) else ""
+    return kind == "anthropic" or "api.anthropic.com" in url.lower()
+
+
 def default_ctx_for(url):
+    if _is_anthropic(url):
+        return 200000
     return DEFAULT_LOCAL_CTX if is_local_url(url) else DEFAULT_CLOUD_CTX
 
 
@@ -232,11 +242,14 @@ def save_config(cfg):
 
 
 def auth(cfg):
+    if _is_anthropic(cfg):
+        return {"x-api-key": cfg.get("api_key", ""), "anthropic-version": "2023-06-01"}
     return {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
 
 
 def list_models(base_url, api_key="", timeout=4):
-    r = _http().get(f"{base_url.rstrip('/')}/models", headers=auth({"api_key": api_key}), timeout=timeout)
+    hdrs = auth({"base_url": base_url, "api_key": api_key})
+    r = _http().get(f"{base_url.rstrip('/')}/models", headers=hdrs, timeout=timeout)
     r.raise_for_status()
     return sorted(m["id"] for m in (r.json().get("data") or ())
                   if isinstance(m, dict) and m.get("id") and "embed" not in m["id"].lower())
@@ -348,6 +361,9 @@ TOOLS = [
     _t("web_search", "Keyless web search.",
        {"query": {"type": "string"}, "topic": {"type": "string", "enum": ["general", "news"]}}, ["query"]),
     _t("web_fetch", "Read public web page as compact text.", {"url": {"type": "string"}, "query": {"type": "string"}}, ["url"]),
+    _t("load_skill", "Load full instructions of a skill listed in the system prompt.", {"name": {"type": "string"}}, ["name"]),
+    _t("delegate", "Run a read-only subagent with a fresh context to explore/research and return a compact summary.",
+       {"task": {"type": "string"}}, ["task"]),
     _t("run_command", "Run a shell command in project dir.", {"command": {"type": "string"}}, ["command"]),
 ]
 READ_ONLY_TOOL_DEFS = [t for t in TOOLS if t["function"]["name"] in READ_ONLY_TOOLS]
@@ -580,6 +596,7 @@ def load_project_instructions(root: Path) -> str:
     parts = []
     for label, p in (("Global kurallar", HOME / "KALFA.md"),
                      ("Proje kuralları (KALFA.md)", root / "KALFA.md"),
+                     ("Proje kuralları (CLAUDE.md)", root / "CLAUDE.md"),
                      ("Proje kuralları (AGENTS.md)", root / "AGENTS.md")):
         if p.is_file():
             try:
@@ -587,6 +604,12 @@ def load_project_instructions(root: Path) -> str:
                     parts.append(f"## {label}\n{txt[:4000]}")
             except OSError:
                 pass
+    try:
+        from ext import discover_skills, format_skills_index
+        if (idx := format_skills_index(discover_skills(root))):
+            parts.append(idx)
+    except Exception:
+        pass
     return "\n\n".join(parts)
 
 
@@ -1208,8 +1231,137 @@ def prune_old_tool_outputs(messages, ctx_limit):
     return pruned
 
 
+def _to_anthropic_payload(cfg, messages, tools=None):
+    sys_parts, conv = [], []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content") or ""
+        if role == "system":
+            if content:
+                sys_parts.append(str(content))
+        elif role == "user":
+            conv.append({"role": "user", "content": str(content)})
+        elif role == "assistant":
+            blocks = []
+            if content:
+                blocks.append({"type": "text", "text": str(content)})
+            for tc in m.get("tool_calls") or ():
+                fn = tc.get("function") or {}
+                try:
+                    inp = json.loads(fn.get("arguments") or "{}")
+                except ValueError:
+                    inp = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id") or "toolu_0",
+                    "name": fn.get("name") or "",
+                    "input": inp if isinstance(inp, dict) else {},
+                })
+            if blocks:
+                conv.append({"role": "assistant", "content": blocks})
+        elif role == "tool":
+            item = {"type": "tool_result", "tool_use_id": m.get("tool_call_id") or "toolu_0", "content": str(content)}
+            if conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], list):
+                conv[-1]["content"].append(item)
+            else:
+                conv.append({"role": "user", "content": [item]})
+    body = {
+        "model": cfg["model"],
+        "max_tokens": int(cfg.get("max_tokens") or 8192),
+        "messages": conv or [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    if sys_parts:
+        body["system"] = "\n\n".join(sys_parts)
+    if tools:
+        body["tools"] = [
+            {
+                "name": t["function"]["name"],
+                "description": t["function"].get("description") or t["function"]["name"],
+                "input_schema": t["function"].get("parameters") or {"type": "object", "properties": {}},
+            }
+            for t in tools
+        ]
+    return body
+
+
+def anthropic_chat(cfg, messages, tools=None, stream_output=True):
+    """Anthropic Claude Messages API SSE akışı (OpenAI mesaj formatına çevrilmiş)."""
+    text, blocks, last_render, last_len, stop_reason = "", {}, 0.0, 0, None
+    body = _to_anthropic_payload(cfg, messages, tools=tools)
+    url = f"{cfg['base_url'].rstrip('/')}/messages"
+    headers = auth(cfg)
+
+    def _stream(live=None, md_cls=None, txt_cls=None):
+        nonlocal text, last_render, last_len, stop_reason
+        with _http().stream("POST", url, json=body, headers=headers) as r:
+            if r.status_code >= 400:
+                r.read()
+                raise RuntimeError(f"Anthropic hatası {r.status_code}: {r.text[:500]}")
+            for line in r.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                et = ev.get("type")
+                if et == "error":
+                    raise RuntimeError(f"Anthropic hatası: {ev.get('error')}")
+                elif et == "content_block_start":
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        blocks[ev.get("index", 0)] = {"id": cb.get("id", ""), "name": cb.get("name", ""), "args": ""}
+                elif et == "content_block_delta":
+                    d = ev.get("delta") or {}
+                    if d.get("type") == "text_delta":
+                        text += d.get("text") or ""
+                    elif d.get("type") == "input_json_delta":
+                        idx = ev.get("index", 0)
+                        if idx in blocks:
+                            blocks[idx]["args"] += d.get("partial_json") or ""
+                elif et == "message_delta":
+                    sr = (ev.get("delta") or {}).get("stop_reason")
+                    if sr:
+                        stop_reason = sr
+                if live is not None and len(text) != last_len:
+                    now = time.monotonic()
+                    if now - last_render >= 0.12 and (shown := visible(text)):
+                        live.update(md_cls(shown)); last_render = now; last_len = len(text)
+        if live is not None:
+            shown = visible(text)
+            live.update(md_cls(shown) if shown else txt_cls(""))
+
+    if stream_output:
+        from rich.live import Live
+        from rich.markdown import Markdown
+        from rich.spinner import Spinner
+        from rich.text import Text
+        with Live(Spinner("dots", text="düşünüyor...", style=ACCENT),
+                  console=_console(), refresh_per_second=8, vertical_overflow="visible") as live:
+            _stream(live, Markdown, Text)
+    else:
+        _stream()
+
+    msg = {"role": "assistant", "content": visible(text)}
+    if blocks:
+        tcs = [{"id": b["id"] or f"toolu_{i}", "type": "function",
+                "function": {"name": b["name"], "arguments": b["args"] or "{}"}}
+               for i, b in sorted(blocks.items()) if b["name"]]
+        if tcs:
+            msg["tool_calls"] = tcs
+    if stop_reason == "max_tokens" and stream_output:
+        _console().print("[dim](yanıt max_tokens sınırında kesildi)[/]")
+    return msg
+
+
 def chat(cfg, messages, tools=None, stream_output=True):
-    """Keep-alive bağlantıyla akıtarak yanıt alır (SSE + plain JSON + inline tool_call fallback)."""
+    """Keep-alive bağlantıyla akıtarak yanıt alır (OpenAI-uyumlu + Anthropic Claude)."""
+    if _is_anthropic(cfg):
+        return anthropic_chat(cfg, messages, tools=tools, stream_output=stream_output)
     text, calls, seen_sse, non_sse, last_render, last_len, finish_reason = "", {}, False, [], 0.0, 0, None
     body = {"model": cfg["model"], "messages": messages, "stream": True}
     if tools:
@@ -1323,7 +1475,7 @@ def _is_parallel_safe(ws: Workspace, name: str, args: dict) -> bool:
     return False
 
 
-def _exec_tool_call(ws: Workspace, call, read_only: bool, c):
+def _exec_tool_call(cfg, ws: Workspace, call, read_only: bool, c, hooks: dict | None = None):
     name = call["function"]["name"]
     if read_only and name not in READ_ONLY_TOOLS:
         return {"role": "tool", "tool_call_id": call["id"],
@@ -1333,12 +1485,56 @@ def _exec_tool_call(ws: Workspace, call, read_only: bool, c):
         if not isinstance(args, dict):
             raise ValueError("Tool arguments must be a JSON object.")
         hint = str(args.get("path") or args.get("query") or args.get("pattern")
-                   or args.get("url") or args.get("source") or args.get("command") or "")
+                   or args.get("url") or args.get("source") or args.get("task")
+                   or args.get("name") or args.get("command") or "")
+        # pre_tool hook kontrolü
+        if hooks:
+            from ext import run_hooks
+            allowed, hook_msg = run_hooks(hooks, "pre_tool", ws.root, tool_name=name, path_hint=hint, payload={"tool": name, "args": args})
+            if not allowed:
+                c.print(f"  [yellow]{_escape(hook_msg)}[/]")
+                return {"role": "tool", "tool_call_id": call["id"], "content": hook_msg}
         c.print(f"[{ACCENT}]⏺[/] [bold]{_escape(name)}[/] [dim]{_escape(hint[:90])}[/]")
-        if _MCP_MANAGER is not None and _MCP_MANAGER.handles(name):
+        if name == "load_skill":
+            from ext import discover_skills
+            skills = discover_skills(ws.root)
+            key = str(args.get("name") or "").strip().lower()
+            res = skills[key]["body"] if key in skills else f"Error: skill not found: {key}. Available: {', '.join(skills) or 'none'}"
+        elif name == "delegate":
+            sub_task = str(args.get("task") or "").strip()
+            if not sub_task:
+                res = "Error: 'task' is required."
+            else:
+                sub_msgs = [
+                    {"role": "system", "content": (
+                        f"You are a focused read-only research subagent for kalfa. Project: {ws.root}. "
+                        "Use read-only tools to investigate and return a concise, factual summary with exact paths/lines."
+                    )},
+                    {"role": "user", "content": sub_task},
+                ]
+                c.print("[dim]  ↳ alt ajan başlatıldı (izole bağlam)...[/]")
+                sub_out = agent_loop(cfg, ws, sub_msgs, read_only=True, quiet=True, max_steps=10)
+                res = (sub_out or "(no summary)")[:4000]
+                c.print("[dim]  ↳ alt ajan özetle döndü.[/]")
+        elif _MCP_MANAGER is not None and _MCP_MANAGER.handles(name):
             res = _MCP_MANAGER.call(name, args)
         else:
             res = ws.run(name, args)
+        # post_tool / post_edit hook'ları
+        if hooks:
+            from ext import run_hooks
+            notes = []
+            _, m1 = run_hooks(hooks, "post_tool", ws.root, tool_name=name, path_hint=hint)
+            if m1:
+                notes.append(m1)
+            if name in _EDIT_TOOLS and str(res).startswith("OK"):
+                _, m2 = run_hooks(hooks, "post_edit", ws.root, tool_name=name, path_hint=hint)
+                if m2:
+                    notes.append(m2)
+            if notes:
+                joined = "\n".join(notes)
+                c.print(f"  [dim]{_escape(joined[:220])}[/]")
+                res = f"{res}\n{joined}"
     except KeyboardInterrupt:
         raise
     except Exception as e:
@@ -1347,11 +1543,16 @@ def _exec_tool_call(ws: Workspace, call, read_only: bool, c):
     return {"role": "tool", "tool_call_id": call["id"], "content": str(res)}
 
 
-def agent_loop(cfg, ws, messages, read_only=False, quiet=False, no_tools=False):
+def agent_loop(cfg, ws, messages, read_only=False, quiet=False, no_tools=False, max_steps=None):
     ctx_limit = int(cfg.get("context_length") or default_ctx_for(cfg["base_url"]))
     active_tools = _active_tool_defs(read_only, no_tools)
+    if max_steps is not None and active_tools:
+        # Alt ajan iç içe alt ajan başlatmasın
+        active_tools = [t for t in active_tools if t["function"]["name"] != "delegate"]
+    from ext import load_hooks
+    hooks = load_hooks(ws.root)
     c = _console()
-    for _ in range(MAX_STEPS):
+    for _ in range(max_steps or MAX_STEPS):
         if (pruned := prune_old_tool_outputs(messages, ctx_limit)) and not quiet:
             c.print(f"[dim]Context dolmaya yaklaştı: {pruned} eski araç çıktısı kısaltıldı.[/]")
         msg = chat(cfg, messages, tools=active_tools, stream_output=not quiet)
@@ -1372,9 +1573,9 @@ def agent_loop(cfg, ws, messages, read_only=False, quiet=False, no_tools=False):
         if can_parallel:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=min(4, len(tcs))) as pool:
-                results = list(pool.map(lambda cl: _exec_tool_call(ws, cl, read_only, c), tcs))
+                results = list(pool.map(lambda cl: _exec_tool_call(cfg, ws, cl, read_only, c, hooks), tcs))
         else:
-            results = [_exec_tool_call(ws, cl, read_only, c) for cl in tcs]
+            results = [_exec_tool_call(cfg, ws, cl, read_only, c, hooks) for cl in tcs]
         messages.extend(results)
     c.print("[yellow]Adım sınırına ulaşıldı, duruyorum.[/]")
     return ""
@@ -1406,6 +1607,13 @@ def run_task(cfg, ws, messages, task, read_only=False, quiet=False, no_tools=Fal
         return final
     finally:
         ws.commit_turn()
+        try:
+            from ext import load_hooks, run_hooks
+            hooks = load_hooks(ws.root)
+            if hooks.get("on_stop"):
+                run_hooks(hooks, "on_stop", ws.root)
+        except Exception:
+            pass
 
 
 def run_research(cfg, ws, messages, topic):
@@ -1518,11 +1726,13 @@ LOGO = r""" _         _  __
 |   < (_| | |  _| (_| |
 |_|\_\__,_|_|_|  \__,_|"""
 
-HELP = """/arastir <konu>   API'siz web araştırması (arama + paralel sayfa okuma)
-/plan <görev>     Salt okunur analiz ve adım adım plan modu
-/hizlandir        Yerel hızlandırıcı repo kur (llama.cpp/koboldcpp) & LM Studio kıyasla
-/mcp [reload]     MCP sunucularını listele veya yeniden bağlan (.kalfa/mcp.json)
-/init             Projeyi tarayıp KALFA.md kural dosyası oluştur
+HELP = """/arastir <konu>     API'siz web araştırması (arama + paralel sıkıştırma)
+/plan <görev>       Salt okunur analiz ve adım adım plan modu
+/hizlandir          Yerel hızlandırıcı repo kur (llama.cpp/koboldcpp) & kıyasla
+/mcp [add <ad>|reload] MCP sunucularını listele, şablondan ekle veya yenile
+/hooks              Tanımlı hooks kurallarını listele (.kalfa/hooks.json)
+/skills             Skills ve özel komutları listele (.kalfa/skills, commands)
+/init               Projeyi tarayıp KALFA.md kural dosyası oluştur
 /model [ad]       Aynı sunucuda hızlı model değiştir
 /setup            Sağlayıcı ve model ayarlarını yeniden kur
 /test [komut]     Test komutu ayarla ('auto' otomatik algılar, boş kapatır)
@@ -1611,6 +1821,12 @@ def _make_completer(ws: Workspace):
 
 
 def main(argv=None):
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     args = parse_args(argv)
     if args.cwd:
         target = Path(args.cwd).resolve()
@@ -1703,14 +1919,47 @@ def main(argv=None):
             if (nc := setup()):
                 cfg, messages, ws.web, ws.always, ws.todos = nc, [system_prompt(ws.root)], False, False, []
         elif cmd == "/mcp":
-            if arg.strip().lower() in ("reload", "yenile"):
+            parts = arg.strip().split()
+            if parts and parts[0].lower() == "add":
+                from ext import MCP_PRESETS, add_mcp_preset
+                if len(parts) < 2:
+                    c.print("[bold]Hazır MCP şablonları:[/] (/mcp add <ad>)")
+                    for k, v in MCP_PRESETS.items():
+                        c.print(f"  [bold {ACCENT}]{k}[/] — {v['desc']}")
+                else:
+                    try:
+                        p = add_mcp_preset(ws.root, parts[1])
+                        c.print(f"[green]✓[/] Eklendi: {_escape(p)}")
+                        _load_mcp(ws.root)
+                    except ValueError as e:
+                        c.print(f"[yellow]{_escape(e)}[/]")
+            elif parts and parts[0].lower() in ("reload", "yenile"):
                 _load_mcp(ws.root)
             if not _MCP_MANAGER or not (_MCP_MANAGER.status_rows()):
-                c.print("[dim]Tanımlı MCP sunucusu yok.[/] ~/.kalfa/mcp.json veya .kalfa/mcp.json oluştur (mcpServers formatında).")
+                c.print("[dim]Tanımlı MCP sunucusu yok.[/] Hazır eklemek için `/mcp add` yaz.")
             else:
                 for sname, st, cnt, err in _MCP_MANAGER.status_rows():
                     mark = f"[green]{st}[/], {cnt} araç" if st == "bağlı" else f"[red]{st}[/]: {_escape(err[:120])}"
                     c.print(f"  [bold {ACCENT}]{_escape(sname)}[/] — {mark}")
+        elif cmd == "/hooks":
+            from ext import load_hooks
+            hk = load_hooks(ws.root)
+            if not hk:
+                c.print("[dim]Tanımlı hook yok.[/] .kalfa/hooks.json içine pre_tool / post_tool / post_edit / on_stop ekle.")
+            else:
+                for ev, entries in hk.items():
+                    for it in entries:
+                        filt = f" [dim](match: {it['match']})[/]" if it.get("match") else ""
+                        c.print(f"  [bold {ACCENT}]{_escape(ev)}[/] → {_escape(it['command'])}{filt}")
+        elif cmd == "/skills":
+            from ext import discover_custom_commands, discover_skills
+            sk, cc = discover_skills(ws.root), discover_custom_commands(ws.root)
+            if not sk and not cc:
+                c.print("[dim]Skill veya özel komut bulunamadı.[/] .kalfa/skills/<ad>/SKILL.md veya .kalfa/commands/<ad>.md ekle.")
+            for s in sk.values():
+                c.print(f"  [bold {ACCENT}]skill:{_escape(s['name'])}[/] — {_escape(s['description'])}")
+            for ck, cv in cc.items():
+                c.print(f"  [bold {ACCENT}]{_escape(ck)}[/] — {_escape(cv['description'])}")
         elif cmd in ("/hizlandir", "/turbo", "/bench"):
             try:
                 lms_u = cfg["base_url"] if is_local_url(cfg["base_url"]) and "1234" in cfg["base_url"] else "http://localhost:1234/v1"
@@ -1797,7 +2046,21 @@ def main(argv=None):
         elif cmd == "/plan" and not arg.strip():
             c.print("Görev yaz: /plan <görev>")
         elif cmd.startswith("/") and cmd not in ("/arastir", "/plan") and "/" not in raw_cmd[1:]:
-            c.print("Bilinmeyen komut, /help yaz.")
+            from ext import discover_custom_commands, expand_custom_command
+            custom_cmds = discover_custom_commands(ws.root)
+            if cmd in custom_cmds:
+                mark = len(messages)
+                try:
+                    prompt_text = expand_custom_command(custom_cmds[cmd], arg.strip())
+                    run_task(cfg, ws, messages, expand_at_files(prompt_text, ws))
+                except KeyboardInterrupt:
+                    del messages[mark:]; ws.commit_turn()
+                    c.print("\n[yellow]Durduruldu. Değişiklikleri geri almak için /undo[/]")
+                except _http_err_types() as e:
+                    del messages[mark:]; ws.commit_turn()
+                    c.print(f"[red]{_escape(e)}[/]")
+            else:
+                c.print("Bilinmeyen komut, /help yaz.")
         else:
             mark = len(messages)
             try:

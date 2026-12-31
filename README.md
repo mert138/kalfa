@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-ff9f43.svg)](LICENSE)
 
 Hızlı, kompakt, çapraz platform (**Windows / macOS / Linux**) terminal kodlama ajanı.  
-Yerel modeller (**LM Studio**, **Ollama**, **`llama.cpp`**, **`koboldcpp`**) ve bulut API'ler (**OpenAI**, **OpenRouter**, **Google Gemini**, herhangi bir OpenAI-uyumlu uç nokta) ile çalışır. Harici arama API anahtarı **istemez**.
+Yerel modeller (**LM Studio**, **Ollama**, **`llama.cpp`**, **`koboldcpp`**) ve bulut API'ler (**Anthropic Claude**, **OpenAI**, **OpenRouter**, **Google Gemini**, herhangi bir OpenAI-uyumlu uç nokta) ile çalışır. Harici arama API anahtarı **istemez**.
 
 ## Neden kalfa?
 - **Çok hızlı açılış:** Lazy import sayesinde `import kalfa` **~29 ms**, soğuk CLI **`--version` ~79 ms**.
@@ -13,8 +13,12 @@ Yerel modeller (**LM Studio**, **Ollama**, **`llama.cpp`**, **`koboldcpp`**) ve 
   - `compress_shell_output` (test/build loglarında ANSI temizliği ve hata odaklama),
   - Sorgu odaklı web sıkıştırma (**~%94 daha küçük** sayfa çıktısı),
   - Paralel salt-okunur araç çalıştırma ve kalıcı disk önbelleği (`~/.kalfa/cache/`).
-- **Gerçek kodlama ajanı:** Dosya okuma/yazma, atomik çok dosyalı `multi_edit`, `edit_file`, `glob_files`, `search` (`rg` varsa onu kullanır), `git_status` / `git_diff`, `run_command`, otomatik test-düzeltme döngüsü (`/test auto`), `/diff`, çok adımlı `/undo` ve `/plan`.
-- **MCP ekosistemi:** Sıfır ek bağımlılıklı stdio MCP istemcisi (`~/.kalfa/mcp.json` veya `.kalfa/mcp.json`).
+- **Gerçek kodlama ajanı:** Dosya okuma/yazma, atomik çok dosyalı `multi_edit`, `edit_file`, `glob_files`, `search` (`rg` varsa onu kullanır), `git_status` / `git_diff`, `run_command`, otomatik test-düzeltme döngüsü (`/test auto`), `/diff`, çok adımlı `/undo`, `/plan` ve izole bağlamlı alt ajan (`delegate`).
+- **Genişletilebilirlik (`CLAUDE.md` / `KALFA.md` / `AGENTS.md`, Hooks, Skills, MCP):**
+  - `CLAUDE.md`, `KALFA.md` ve `AGENTS.md` otomatik yüklenir.
+  - **Hooks** (`.kalfa/hooks.json`): `pre_tool` (engelleme destekli), `post_tool`, `post_edit`, `on_stop`.
+  - **Skills & özel komutlar**: `.kalfa/skills/*/SKILL.md` (ihtiyaç anında `load_skill` ile yüklenir) ve `.kalfa/commands/*.md` (`$ARGUMENTS` destekli).
+  - **MCP ekosistemi**: Sıfır ek bağımlılıklı stdio MCP istemcisi + `/mcp add <şablon>` (`filesystem`, `memory`, `fetch`, `git`, `github`, `sqlite`).
 - **Yerel motor hızlandırma (`/hizlandir`):** Kurulumda veya istediğin zaman `ggml-org/llama.cpp` / `LostRuins/koboldcpp` kurar ve **LM Studio ile aynı promptta** canlı hız kıyaslaması yapar.
 
 > **Gerçek ölçüm (RTX 4060 8 GB, `Qwen4-35B-A3B-Q4_K_M.gguf`, 160 token):**  
@@ -66,7 +70,9 @@ Oturum içinde `/mcp` ile durumu gör, `/mcp reload` ile yeniden bağlan.
 | `/arastir <konu>` | API anahtarsız web araması + paralel sayfa okuma + ~%94 sıkıştırma |
 | `/plan <görev>` | Salt okunur kod analizi ve adım adım plan |
 | `/hizlandir` | `llama.cpp` / `koboldcpp` kur & LM Studio ile aynı promptta kıyasla |
-| `/mcp [reload]` | MCP sunucularını listele veya yeniden yükle |
+| `/mcp [add <ad>\|reload]` | MCP sunucularını listele, hazır şablondan ekle (`filesystem`, `git`, `fetch`, `memory`, `sqlite`, `github`) veya yenile |
+| `/hooks` | Aktif hook kurallarını listele (`.kalfa/hooks.json`) |
+| `/skills` | Skills ve özel slash komutlarını listele (`.kalfa/skills/`, `.kalfa/commands/`) |
 | `/init` | Projeyi tarayıp `KALFA.md` kural dosyası oluştur |
 | `/model [ad]` | Aynı sunucuda hızlı model değiştir |
 | `/setup` | Sağlayıcı ve model ayarlarını yeniden kur |

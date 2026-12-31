@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kalfa"
-version = "0.8.0"
-description = "Hızlı, kompakt, sıfır kurulumlu terminal kodlama ajanı (yerel + bulut + MCP)"
+version = "0.9.0"
+description = "Hızlı, kompakt, çapraz platform terminal kodlama ajanı (yerel + Claude/OpenAI/Gemini + MCP + Hooks + Skills)"
 requires-python = ">=3.10"
 dependencies = ["httpx", "prompt_toolkit", "rich", "ddgs"]
 
@@ -13,4 +13,4 @@ dependencies = ["httpx", "prompt_toolkit", "rich", "ddgs"]
 kalfa = "kalfa:main"
 
 [tool.setuptools]
-py-modules = ["kalfa", "web", "turbo", "mcp_client"]
+py-modules = ["kalfa", "web", "turbo", "mcp_client", "ext"]
