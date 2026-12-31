@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kalfa"
-version = "0.3.0"
+version = "0.4.0"
 description = "Yerel ve bulut modeller için sıfır kurulumlu terminal kodlama ajanı"
 requires-python = ">=3.10"
 dependencies = ["httpx", "prompt_toolkit", "rich", "ddgs"]

@@ -164,8 +164,10 @@ def test_chat_handles_null_tool_index_and_bad_json():
     fake_ctx.__enter__.return_value = fake_resp
     fake_ctx.__exit__.return_value = False
 
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_ctx
     cfg = {"base_url": "http://localhost:1234/v1", "model": "m", "api_key": ""}
-    with patch.object(kalfa.httpx, "stream", return_value=fake_ctx):
+    with patch.object(kalfa, "_http", return_value=fake_client):
         msg = kalfa.chat(cfg, [{"role": "user", "content": "test"}], stream_output=False)
     assert msg["content"] == "hi"
     assert len(msg["tool_calls"]) == 1
@@ -183,8 +185,10 @@ def test_chat_handles_non_sse_json_response():
     fake_ctx.__enter__.return_value = fake_resp
     fake_ctx.__exit__.return_value = False
 
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_ctx
     cfg = {"base_url": "http://localhost:1234/v1", "model": "m", "api_key": ""}
-    with patch.object(kalfa.httpx, "stream", return_value=fake_ctx):
+    with patch.object(kalfa, "_http", return_value=fake_client):
         msg = kalfa.chat(cfg, [{"role": "user", "content": "test"}], stream_output=False)
     assert msg["content"] == "tek yanıt"
 
@@ -233,7 +237,9 @@ def test_web_html_to_text_and_redirect_without_location():
     fake_ctx = MagicMock()
     fake_ctx.__enter__.return_value = fake_resp
     fake_ctx.__exit__.return_value = False
-    with patch.object(web, "check_url"), patch.object(web.httpx, "stream", return_value=fake_ctx):
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_ctx
+    with patch.object(web, "check_url"), patch.object(web, "_client", return_value=fake_client):
         with pytest.raises(ValueError, match="Location"):
             web.web_fetch("https://example.com/redir", use_cache=False)
 
