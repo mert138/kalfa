@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 HOME = Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa"))
 CONFIG, SESSIONS_DIR = HOME / "config.json", HOME / "sessions"
 ACCENT = "#ff9f43"
@@ -63,7 +63,7 @@ PROVIDERS = {
 }
 COMMAND_NAMES = (
     "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/mcp", "/hooks", "/skills",
-    "/init", "/model", "/setup", "/test", "/diff", "/undo", "/compact", "/context",
+    "/open", "/init", "/model", "/setup", "/test", "/diff", "/undo", "/compact", "/context",
     "/ctx", "/save", "/load", "/sessions", "/izin", "/clear", "/help", "/exit",
 )
 READ_ONLY_TOOLS = frozenset((
@@ -160,8 +160,15 @@ def _print_panel(body, title="", border_style=ACCENT, expand=True):
     _console().print(Panel(body, title=title or None, border_style=border_style, expand=expand))
 
 
+def _diff_stats(diff_text: str) -> str:
+    added = sum(1 for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+    return f"+{added} / -{removed} satır"
+
+
 def _print_diff(diff_text, limit=6000):
     from rich.syntax import Syntax
+    _console().print(f"[dim]Değişiklik özeti: {_diff_stats(diff_text)}[/]")
     _console().print(Syntax(diff_text[:limit], "diff", background_color="default", word_wrap=True))
 
 
@@ -206,9 +213,15 @@ def _is_anthropic(cfg_or_url) -> bool:
     return kind == "anthropic" or "api.anthropic.com" in url.lower()
 
 
-def default_ctx_for(url):
+_ONE_MILLION_HINTS = ("gemini-2.5", "gemini-3", "gpt-4.1", "claude-opus-4", "claude-sonnet-4", "[1m]", "-1m")
+
+
+def default_ctx_for(url, model=""):
+    m_low = (model or "").lower()
+    if not is_local_url(url) and any(h in m_low for h in _ONE_MILLION_HINTS):
+        return 1_000_000
     if _is_anthropic(url):
-        return 200000
+        return 200_000
     return DEFAULT_LOCAL_CTX if is_local_url(url) else DEFAULT_CLOUD_CTX
 
 
@@ -224,7 +237,7 @@ def normalize_config(cfg):
     out.setdefault("api_key", "")
     out.setdefault("provider", url)
     out.setdefault("test_cmd", "")
-    out.setdefault("context_length", default_ctx_for(url))
+    out.setdefault("context_length", default_ctx_for(url, model))
     return out
 
 
@@ -362,8 +375,13 @@ TOOLS = [
        {"query": {"type": "string"}, "topic": {"type": "string", "enum": ["general", "news"]}}, ["query"]),
     _t("web_fetch", "Read public web page as compact text.", {"url": {"type": "string"}, "query": {"type": "string"}}, ["url"]),
     _t("load_skill", "Load full instructions of a skill listed in the system prompt.", {"name": {"type": "string"}}, ["name"]),
-    _t("delegate", "Run a read-only subagent with a fresh context to explore/research and return a compact summary.",
-       {"task": {"type": "string"}}, ["task"]),
+    _t("delegate", "Run a subagent with a fresh context (research or edit mode) and return a compact summary.",
+       {
+           "task": {"type": "string"},
+           "mode": {"type": "string", "enum": ["research", "edit"]},
+           "max_steps": {"type": "integer"},
+           "model": {"type": "string"},
+       }, ["task"]),
     _t("run_command", "Run a shell command in project dir.", {"command": {"type": "string"}}, ["command"]),
 ]
 READ_ONLY_TOOL_DEFS = [t for t in TOOLS if t["function"]["name"] in READ_ONLY_TOOLS]
@@ -1272,7 +1290,7 @@ def _to_anthropic_payload(cfg, messages, tools=None):
         "stream": True,
     }
     if sys_parts:
-        body["system"] = "\n\n".join(sys_parts)
+        body["system"] = [{"type": "text", "text": "\n\n".join(sys_parts), "cache_control": {"type": "ephemeral"}}]
     if tools:
         body["tools"] = [
             {
@@ -1282,6 +1300,7 @@ def _to_anthropic_payload(cfg, messages, tools=None):
             }
             for t in tools
         ]
+        body["tools"][-1]["cache_control"] = {"type": "ephemeral"}
     return body
 
 
@@ -1472,6 +1491,8 @@ def _is_parallel_safe(ws: Workspace, name: str, args: dict) -> bool:
             return False
     if name == "web_fetch" and args.get("url"):
         return args["url"] in ws.urls
+    if name == "delegate":
+        return str(args.get("mode") or "research").lower() != "edit"
     return False
 
 
@@ -1502,18 +1523,24 @@ def _exec_tool_call(cfg, ws: Workspace, call, read_only: bool, c, hooks: dict | 
             res = skills[key]["body"] if key in skills else f"Error: skill not found: {key}. Available: {', '.join(skills) or 'none'}"
         elif name == "delegate":
             sub_task = str(args.get("task") or "").strip()
+            mode = str(args.get("mode") or "research").strip().lower()
+            sub_ro = (mode != "edit") or read_only
+            sub_steps = min(max(int(args.get("max_steps") or 15), 1), 30)
+            sub_cfg = {**cfg, "model": str(args["model"]).strip()} if args.get("model") else cfg
             if not sub_task:
                 res = "Error: 'task' is required."
             else:
+                role_txt = "read-only research" if sub_ro else "focused coding"
                 sub_msgs = [
                     {"role": "system", "content": (
-                        f"You are a focused read-only research subagent for kalfa. Project: {ws.root}. "
-                        "Use read-only tools to investigate and return a concise, factual summary with exact paths/lines."
+                        f"You are a focused {role_txt} subagent for kalfa. Project: {ws.root}. "
+                        "Complete the delegated task efficiently and return a concise, factual summary "
+                        "with exact file paths and line numbers."
                     )},
                     {"role": "user", "content": sub_task},
                 ]
-                c.print("[dim]  ↳ alt ajan başlatıldı (izole bağlam)...[/]")
-                sub_out = agent_loop(cfg, ws, sub_msgs, read_only=True, quiet=True, max_steps=10)
+                c.print(f"[dim]  ↳ alt ajan ({'araştırma' if sub_ro else 'düzenleme'}, max {sub_steps} adım)...[/]")
+                sub_out = agent_loop(sub_cfg, ws, sub_msgs, read_only=sub_ro, quiet=True, max_steps=sub_steps)
                 res = (sub_out or "(no summary)")[:4000]
                 c.print("[dim]  ↳ alt ajan özetle döndü.[/]")
         elif _MCP_MANAGER is not None and _MCP_MANAGER.handles(name):
@@ -1727,11 +1754,12 @@ LOGO = r""" _         _  __
 |_|\_\__,_|_|_|  \__,_|"""
 
 HELP = """/arastir <konu>     API'siz web araştırması (arama + paralel sıkıştırma)
-/plan <görev>       Salt okunur analiz ve adım adım plan modu
+/plan <görev>       Salt okunur analiz, plan ve onaylı uygulama modu
 /hizlandir          Yerel hızlandırıcı repo kur (llama.cpp/koboldcpp) & kıyasla
 /mcp [add <ad>|reload] MCP sunucularını listele, şablondan ekle veya yenile
 /hooks              Tanımlı hooks kurallarını listele (.kalfa/hooks.json)
 /skills             Skills ve özel komutları listele (.kalfa/skills, commands)
+/open <dosya[:sat]> Dosyayı VS Code / Cursor / editörde aç
 /init               Projeyi tarayıp KALFA.md kural dosyası oluştur
 /model [ad]       Aynı sunucuda hızlı model değiştir
 /setup            Sağlayıcı ve model ayarlarını yeniden kur
@@ -1750,6 +1778,30 @@ HELP = """/arastir <konu>     API'siz web araştırması (arama + paralel sıkı
 /exit             Çıkış
 
 Kısayollar: @dosya.py (dosya ekle, Tab tamamla)  |  !komut (direkt çalıştır)"""
+
+
+def open_in_editor(ws: Workspace, spec: str) -> str:
+    raw = spec.strip()
+    if not raw:
+        return "Kullanım: /open <dosya[:satır]>"
+    m = re.match(r"^(.*?)(?::(\d+))?$", raw)
+    target_rel, line_no = m.group(1), m.group(2)
+    f = ws.path(target_rel)
+    if not f.exists():
+        return f"Dosya bulunamadı: {target_rel}"
+    for ed in ("code", "cursor"):
+        if (exe := shutil.which(ed)):
+            loc = f"{f}:{line_no}" if line_no else str(f)
+            subprocess.Popen([exe, "-g", loc], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return f"{ed} içinde açıldı: {ws.rel(f)}" + (f":{line_no}" if line_no else "")
+    if sys.platform == "win32":
+        os.startfile(str(f))
+        return f"Açıldı: {ws.rel(f)}"
+    opener = shutil.which("open") or shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, str(f)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Açıldı: {ws.rel(f)}"
+    return "Uygun editör bulunamadı (code/cursor/xdg-open)."
 
 
 def banner(cfg, root: Path, ws: Workspace):
@@ -2031,6 +2083,11 @@ def main(argv=None):
                 c.print(f"[green]✓[/] Yüklendi ({len(messages)} mesaj).")
             else:
                 c.print("[yellow]Oturum bulunamadı.[/]")
+        elif cmd == "/open":
+            try:
+                _print_text(open_in_editor(ws, arg))
+            except ValueError as e:
+                c.print(f"[red]{_escape(e)}[/]")
         elif cmd == "/init":
             if (ws.root / "KALFA.md").exists():
                 c.print("[yellow]KALFA.md zaten var.[/]")
@@ -2071,6 +2128,13 @@ def main(argv=None):
                     pp = ("PLAN MODE (read-only). Do NOT modify any files. Inspect the codebase and present a "
                           f"step-by-step plan with exact file paths:\n\n{expand_at_files(arg.strip(), ws)}")
                     run_task(cfg, ws, messages, pp, read_only=True)
+                    ans = _prompt("\nBu planı uygulayayım mı? [e]vet / [h]ayır / [d]üzenleme ekle: ").strip().lower()
+                    if ans in ("e", "evet", "y", "yes"):
+                        run_task(cfg, ws, messages, "Approved. Execute the plan above carefully and run tests if configured.")
+                    elif ans in ("d", "duzenle", "edit"):
+                        note = _prompt("Eklemek/değiştirmek istediğin not: ").strip()
+                        if note:
+                            run_task(cfg, ws, messages, f"Execute the plan above with these adjustments:\n{note}")
                 else:
                     run_task(cfg, ws, messages, expand_at_files(line, ws))
             except KeyboardInterrupt:

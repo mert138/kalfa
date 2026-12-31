@@ -13,7 +13,8 @@ Yerel modeller (**LM Studio**, **Ollama**, **`llama.cpp`**, **`koboldcpp`**) ve 
   - `compress_shell_output` (test/build loglarında ANSI temizliği ve hata odaklama),
   - Sorgu odaklı web sıkıştırma (**~%94 daha küçük** sayfa çıktısı),
   - Paralel salt-okunur araç çalıştırma ve kalıcı disk önbelleği (`~/.kalfa/cache/`).
-- **Gerçek kodlama ajanı:** Dosya okuma/yazma, atomik çok dosyalı `multi_edit`, `edit_file`, `glob_files`, `search` (`rg` varsa onu kullanır), `git_status` / `git_diff`, `run_command`, otomatik test-düzeltme döngüsü (`/test auto`), `/diff`, çok adımlı `/undo`, `/plan` ve izole bağlamlı alt ajan (`delegate`).
+- **Gerçek kodlama ajanı:** Dosya okuma/yazma, atomik çok dosyalı `multi_edit`, `edit_file`, `glob_files`, `search` (`rg` varsa onu kullanır), `git_status` / `git_diff`, `run_command`, otomatik test-düzeltme döngüsü (`/test auto`), `+X/-Y` satır özetli `/diff`, çok adımlı `/undo`, onaylı etkileşimli `/plan` (`e`/`h`/`d`), `/open <dosya[:satır]>` IDE entegrasyonu ve araştırma/düzenleme destekli alt ajan (`delegate`).
+- **Geniş bağlam & prompt cache:** `gemini-2.5/3`, `gpt-4.1`, `claude-sonnet-4` / `claude-opus-4` modellerinde otomatik **1M token** sınırı + Anthropic `ephemeral` prompt caching.
 - **Genişletilebilirlik (`CLAUDE.md` / `KALFA.md` / `AGENTS.md`, Hooks, Skills, MCP):**
   - `CLAUDE.md`, `KALFA.md` ve `AGENTS.md` otomatik yüklenir.
   - **Hooks** (`.kalfa/hooks.json`): `pre_tool` (engelleme destekli), `post_tool`, `post_edit`, `on_stop`.
@@ -73,6 +74,7 @@ Oturum içinde `/mcp` ile durumu gör, `/mcp reload` ile yeniden bağlan.
 | `/mcp [add <ad>\|reload]` | MCP sunucularını listele, hazır şablondan ekle (`filesystem`, `git`, `fetch`, `memory`, `sqlite`, `github`) veya yenile |
 | `/hooks` | Aktif hook kurallarını listele (`.kalfa/hooks.json`) |
 | `/skills` | Skills ve özel slash komutlarını listele (`.kalfa/skills/`, `.kalfa/commands/`) |
+| `/open <dosya[:satır]>` | Dosyayı VS Code / Cursor / sistem editöründe aç |
 | `/init` | Projeyi tarayıp `KALFA.md` kural dosyası oluştur |
 | `/model [ad]` | Aynı sunucuda hızlı model değiştir |
 | `/setup` | Sağlayıcı ve model ayarlarını yeniden kur |
@@ -97,4 +99,4 @@ pip install . pytest
 python -m pytest -v
 ```
 
-Sürüm geçmişi için [CHANGELOG.md](CHANGELOG.md), lisans için [LICENSE](LICENSE) (MIT).
+Belgeler: [docs/MCP.md](docs/MCP.md) (MCP, Hooks, Skills rehberi) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE) (MIT).

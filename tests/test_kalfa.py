@@ -738,7 +738,8 @@ def test_anthropic_auth_and_payload_translation():
         {"role": "tool", "tool_call_id": "t1", "content": "1| pass"},
     ]
     payload = kalfa._to_anthropic_payload(cfg, msgs, tools=kalfa.READ_ONLY_TOOL_DEFS[:1])
-    assert payload["system"] == "Be brief."
+    assert payload["system"][0]["text"] == "Be brief."
+    assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert payload["tools"][0]["input_schema"]["type"] == "object"
     assert payload["messages"][1]["content"][1]["type"] == "tool_use"
     assert payload["messages"][2]["content"][0]["type"] == "tool_result"
@@ -844,3 +845,91 @@ def test_workspace_git_status_and_diff_graceful_without_git(tmp_path):
     ws._has_git = False
     code, msg = ws.git("status")
     assert code == 1 and "not installed" in msg
+
+
+def test_default_ctx_auto_detects_one_million_models():
+    assert kalfa.default_ctx_for("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro") == 1_000_000
+    assert kalfa.default_ctx_for("https://api.openai.com/v1", "gpt-4.1") == 1_000_000
+    assert kalfa.default_ctx_for("https://api.anthropic.com/v1", "claude-sonnet-4-20250514") == 1_000_000
+    assert kalfa.default_ctx_for("https://api.anthropic.com/v1", "claude-3-5-haiku") == 200_000
+    assert kalfa.default_ctx_for("http://127.0.0.1:8080/v1", "gemini-2.5-pro") == kalfa.DEFAULT_LOCAL_CTX
+
+
+def test_anthropic_prompt_caching_headers_in_payload():
+    cfg = {"base_url": "https://api.anthropic.com/v1", "api_key": "k", "model": "claude-sonnet-4"}
+    payload = kalfa._to_anthropic_payload(
+        cfg,
+        [{"role": "system", "content": "rules"}, {"role": "user", "content": "hi"}],
+        tools=kalfa.READ_ONLY_TOOL_DEFS[:2],
+    )
+    assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert payload["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_delegate_edit_mode_and_parallel_research(tmp_path):
+    f = tmp_path / "target.txt"
+    f.write_text("old\n", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+    ws.always = True
+    seen = []
+
+    def fake_chat(_cfg, _msgs, tools=None, stream_output=True):
+        seen.append([t["function"]["name"] for t in (tools or [])])
+        return {"role": "assistant", "content": "Edited ok"}
+
+    cfg = {"base_url": "http://localhost:1234/v1", "model": "m", "api_key": "", "context_length": 16000}
+    call = {"id": "d2", "function": {"name": "delegate", "arguments": '{"task":"update","mode":"edit","max_steps":20,"model":"fast-m"}'}}
+    with patch.object(kalfa, "chat", side_effect=fake_chat):
+        res = kalfa._exec_tool_call(cfg, ws, call, False, kalfa._console())
+    assert res["content"] == "Edited ok"
+    assert "edit_file" in seen[0]
+    assert "delegate" not in seen[0]
+    assert kalfa._is_parallel_safe(ws, "delegate", {"mode": "research"})
+    assert not kalfa._is_parallel_safe(ws, "delegate", {"mode": "edit"})
+
+
+def test_diff_stats_counts_added_and_removed():
+    d = "--- a.py\n+++ a.py\n@@ -1,2 +1,2 @@\n-old\n+new1\n+new2\n"
+    assert kalfa._diff_stats(d) == "+2 / -1 satır"
+
+
+def test_open_in_editor_uses_code_cli(tmp_path):
+    f = tmp_path / "app.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    ws = kalfa.Workspace(tmp_path)
+    with patch.object(kalfa.shutil, "which", side_effect=lambda x: "/usr/bin/code" if x == "code" else None), \
+         patch.object(kalfa.subprocess, "Popen") as mock_popen:
+        msg = kalfa.open_in_editor(ws, "app.py:42")
+    assert "code içinde açıldı" in msg
+    assert mock_popen.call_args[0][0][1:] == ["-g", f"{f}:42"]
+
+
+def test_open_in_editor_missing_file_and_traversal(tmp_path):
+    ws = kalfa.Workspace(tmp_path)
+    assert "bulunamadı" in kalfa.open_in_editor(ws, "missing.py")
+    with pytest.raises(ValueError, match="dışına"):
+        kalfa.open_in_editor(ws, "../secret.py")
+
+
+def test_detect_test_command_node_cargo_go(tmp_path):
+    (tmp_path / "package.json").write_text('{"scripts":{"test":"vitest run"}}', encoding="utf-8")
+    assert kalfa.detect_test_command(tmp_path) == "npm test"
+    (tmp_path / "package.json").unlink()
+    (tmp_path / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    assert kalfa.detect_test_command(tmp_path) == "cargo test"
+    (tmp_path / "Cargo.toml").unlink()
+    (tmp_path / "go.mod").write_text("module x\n", encoding="utf-8")
+    assert kalfa.detect_test_command(tmp_path) == "go test ./..."
+
+
+def test_web_fetch_rejects_non_text_content_type():
+    fake_resp = MagicMock()
+    fake_resp.is_redirect = False
+    fake_resp.headers = {"content-type": "image/png"}
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.__exit__.return_value = False
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_resp
+    with patch.object(web, "check_url"), patch.object(web, "_client", return_value=fake_client):
+        with pytest.raises(ValueError, match="Metin olmayan"):
+            web.web_fetch("https://example.com/pic.png", use_cache=False)

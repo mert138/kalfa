@@ -2,6 +2,14 @@
 
 All notable changes to **kalfa** are documented here.
 
+## [1.0.0] — 2027-01-01
+- **Upgraded `delegate` subagent**: Supports both `research` (parallel-safe) and `edit` modes, configurable `max_steps` (1–30), and optional `model` override.
+- **Interactive `/plan` approval flow**: Approve (`e`), cancel (`h`), or refine with notes (`d`) right after plan generation.
+- **Auto 1M context detection & Anthropic prompt caching**: Automatically sets `1_000_000` context for 1M cloud models and adds `cache_control: {"type": "ephemeral"}` for Claude system prompts and tool schemas.
+- **Editor integration (`/open <file[:line]>`) & diff stats**: Opens files in VS Code / Cursor / OS editor and prints `+added / -removed` diff summaries.
+- **Documentation**: Added `docs/MCP.md` and `docs/ARCHITECTURE.md`.
+- **Tests**: Expanded to **60 passing tests** across Ubuntu / macOS / Windows CI matrix.
+
 ## [0.9.0] — 2027-01-01
 - **Native Anthropic Claude API**: Direct Messages API streaming (`x-api-key`, `anthropic-version: 2023-06-01`, `tool_use` / `tool_result` translation, `200000` default context).
 - **Subagent (`delegate`)**: Isolated read-only child loop (max 10 steps) returning only a compact summary to keep parent context lean.
