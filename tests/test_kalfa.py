@@ -326,3 +326,16 @@ def test_run_research_disables_extra_tool_calls(tmp_path):
          patch.object(kalfa, "chat", return_value={"role": "assistant", "content": "ESP32 240 MHz çalışır."}) as mock_chat:
         kalfa.run_research(cfg, ws, [kalfa.system_prompt(tmp_path)], "esp32 mhz")
     assert mock_chat.call_args.kwargs["tools"] is None
+
+
+def test_fetch_many_falls_back_after_failure():
+    def fake_fetch(url):
+        if "blocked" in url:
+            raise RuntimeError("403 Forbidden")
+        return f"content from {url}"
+
+    urls = ["https://blocked1.test", "https://ok1.test", "https://blocked2.test", "https://ok2.test"]
+    with patch.object(web, "web_fetch", side_effect=fake_fetch):
+        res = web.fetch_many(urls, limit=2)
+    ok_urls = [u for u, txt, err in res if err is None and txt]
+    assert ok_urls == ["https://ok1.test", "https://ok2.test"]

@@ -7,7 +7,12 @@ from collections import OrderedDict
 from urllib.parse import urljoin, urlsplit
 
 MAX_BYTES, MAX_REDIRECTS, CACHE_TTL, CACHE_MAX = 1_500_000, 5, 300, 64
-UA = "Mozilla/5.0 (compatible; kalfa/0.4)"
+UA = "kalfa/0.4.2 (https://github.com/mert138/kalfa)"
+DEFAULT_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+    "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
+}
 ALLOWED_TYPES = ("text", "json", "xml", "xhtml", "markdown", "javascript", "yaml")
 _WS_RE = re.compile(r"[ \t\r\f\v]+")
 _CT_CHARSET_RE = re.compile(r"charset=([^\s;\"']+)", re.I)
@@ -20,7 +25,7 @@ def _client():
     global _CLIENT
     if _CLIENT is None:
         import httpx
-        _CLIENT = httpx.Client(timeout=20, headers={"User-Agent": UA},
+        _CLIENT = httpx.Client(timeout=20, headers=DEFAULT_HEADERS,
                                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4))
     return _CLIENT
 
@@ -198,18 +203,30 @@ def web_fetch(url, use_cache=True):
 
 
 def fetch_many(urls, limit=3, per_page_chars=4500):
-    """Birden fazla URL'yi paralel okuyup (url, content, error) listesi döndürür."""
-    targets = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))[:limit]
-    if not targets:
+    """Birden fazla URL'yi paralel okuyup `limit` adet başarılı sayfa döndürür (403/hata olursa sıradakini dener)."""
+    candidates = list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
+    if not candidates or limit <= 0:
         return []
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    res = {}
-    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
-        futs = {pool.submit(web_fetch, u): u for u in targets}
-        for f in as_completed(futs):
-            u = futs[f]
-            try:
-                res[u] = (f.result()[:per_page_chars], None)
-            except Exception as e:
-                res[u] = ("", f"{type(e).__name__}: {e}")
-    return [(u, *res[u]) for u in targets]
+    ok, failed = [], []
+    idx = 0
+    with ThreadPoolExecutor(max_workers=min(4, max(1, limit))) as pool:
+        while idx < len(candidates) and len(ok) < limit:
+            need = limit - len(ok)
+            batch = candidates[idx:idx + need]
+            idx += len(batch)
+            futs = {pool.submit(web_fetch, u): u for u in batch}
+            batch_res = {}
+            for f in as_completed(futs):
+                u = futs[f]
+                try:
+                    batch_res[u] = (f.result()[:per_page_chars], None)
+                except Exception as e:
+                    batch_res[u] = ("", f"{type(e).__name__}: {e}")
+            for u in batch:
+                txt, err = batch_res[u]
+                if err is None and txt:
+                    ok.append((u, txt, None))
+                else:
+                    failed.append((u, "", err or "Boş içerik"))
+    return (ok + failed)[:max(limit, len(ok))]
