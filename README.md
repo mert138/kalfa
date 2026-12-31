@@ -20,11 +20,12 @@ Araç kullanabilen (tool calling) bir model seç. Yerel modellerde context uzunl
 - **Güvenlik**: `.gitignore` uyumu, hassas dosya koruması (`.env`, `.pem`, `.key`), tehlikeli komut engeli/zorunlu onayı, SSRF korumalı `web_fetch` ve web içeriği sonrası otomatik onay sıfırlama.
 - **Çoklu `/undo` ve `/diff`**: Dosya ve boş klasör değişiklikleri için çok adımlı geri alma.
 - **Oturum yönetimi**: `/save [ad]`, `/load <ad>`, `/sessions`.
+- **Yerel model hızlandırma & kıyas (`/hizlandir`)**: Kurulumda veya istediğin zaman `ggml-org/llama.cpp` / `LostRuins/koboldcpp` kurar, yerel `.gguf` modellerini otomatik bulur ve LM Studio ile **aynı promptta** (TTFT, tok/s, toplam süre) canlı kıyas yapar.
 - **Kısayollar**: `@dosya.py` (prompta dosya ekle, Tab ile tamamla) ve `!komut` (model harcamadan direkt komut çalıştır).
 - **Tek seferlik (headless) mod**: `kalfa "README dosyasını özetle"` veya `kalfa --cwd . --yes "..."`.
 
 ## Komutlar
-`/arastir <konu>` `/plan <görev>` `/init` `/model [ad]` `/setup` `/test [komut|auto]` `/diff` `/undo` `/compact` `/context` `/ctx <sayı>` `/save [ad]` `/load <ad>` `/sessions` `/izin` `/clear` `/help` `/exit`
+`/arastir <konu>` `/plan <görev>` `/hizlandir` `/init` `/model [ad]` `/setup` `/test [komut|auto]` `/diff` `/undo` `/compact` `/context` `/ctx <sayı>` `/save [ad]` `/load <ad>` `/sessions` `/izin` `/clear` `/help` `/exit`
 
 ## Dikkat
 - Komutlar senin bilgisayarında çalışır. Onaylamadan önce oku. "soru sorma" (`s`) seçsen bile tehlikeli komutlar, silme işlemleri ve hassas dosyalar her zaman onay ister.

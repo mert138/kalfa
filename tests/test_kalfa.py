@@ -454,3 +454,80 @@ def test_web_persistent_disk_cache(tmp_path, monkeypatch):
     web._DISK_LOADED = False
     assert web.web_fetch("https://cached.example/page", use_cache=True) == "Kalıcı içerik"
     web.clear_cache()
+
+
+def test_turbo_pick_llama_assets_cuda_vulkan_cpu():
+    import turbo
+    assets = [
+        {"name": "llama-b100-bin-win-cuda-13.5-x64.zip"},
+        {"name": "cudart-llama-bin-win-cuda-13.5-x64.zip"},
+        {"name": "llama-b100-bin-win-cuda-12.4-x64.zip"},
+        {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip"},
+        {"name": "llama-b100-bin-win-vulkan-x64.zip"},
+        {"name": "llama-b100-bin-win-cpu-x64.zip"},
+    ]
+    picked, var = turbo.pick_llama_assets(assets, {"os": "windows", "arch": "x64", "gpu": "RTX 4060", "driver": "621.24"})
+    assert var == "CUDA 13.5"
+    assert len(picked) == 2
+
+    picked_old, var_old = turbo.pick_llama_assets(assets, {"os": "windows", "arch": "x64", "gpu": "RTX 3060", "driver": "550.00"})
+    assert var_old == "CUDA 12.4"
+    assert len(picked_old) == 2
+
+    picked_vulk, var_vulk = turbo.pick_llama_assets(assets, {"os": "windows", "arch": "x64", "gpu": None, "driver": ""})
+    assert var_vulk == "Vulkan"
+    assert picked_vulk[0]["name"].endswith("vulkan-x64.zip")
+
+
+def test_turbo_match_gguf_and_build_command(tmp_path):
+    import turbo
+    g1 = tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf"
+    g2 = tmp_path / "Llama-3.3-70B-Q4_K_M.gguf"
+    g1.write_bytes(b"x")
+    g2.write_bytes(b"x")
+    assert turbo.match_gguf_for_model("qwen/qwen4-35b-a3b", [g1, g2]) == g1
+
+    info = {"id": "llama.cpp", "binary": str(tmp_path / "llama-server.exe")}
+    with patch.object(turbo, "_probe_llama_flags", return_value={"-fa", "--cache-type-k", "--cache-type-v", "--fit", "--jinja", "--no-webui"}):
+        cmd = turbo.build_engine_command(info, g1, port=8080, ctx=16000)
+    assert "-fa" in cmd and "on" in cmd
+    assert "--fit" in cmd
+    assert "--cache-type-k" in cmd and "q8_0" in cmd
+
+
+def test_turbo_benchmark_url_streaming_and_timings():
+    import turbo
+    sse_lines = [
+        'data: {"choices":[{"delta":{"content":"def "}}]}',
+        'data: {"choices":[{"delta":{"content":"is_prime(n):"}}]}',
+        'data: {"choices":[],"usage":{"completion_tokens":12},"timings":{"predicted_per_second":48.5}}',
+        'data: [DONE]',
+    ]
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.iter_lines.return_value = iter(sse_lines)
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.__exit__.return_value = False
+    fake_client = MagicMock()
+    fake_client.stream.return_value = fake_resp
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+
+    with patch.object(turbo, "_http", return_value=fake_client):
+        res = turbo.benchmark_url("http://127.0.0.1:8080/v1", "test-model")
+    assert res["exact"] is True
+    assert res["tokens"] == 12
+    assert res["tps"] == 48.5
+    assert res["ttft_ms"] >= 0
+
+
+def test_turbo_safe_extract_zip_blocks_traversal(tmp_path):
+    import zipfile
+    import turbo
+    zp = tmp_path / "evil.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("../escape.txt", "boom")
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises(ValueError, match="Güvensiz"):
+        turbo._safe_extract_zip(zp, dest)

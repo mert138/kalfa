@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 HOME = Path(os.environ.get("KALFA_HOME", Path.home() / ".kalfa"))
 CONFIG, SESSIONS_DIR = HOME / "config.json", HOME / "sessions"
 ACCENT = "#ff9f43"
@@ -60,8 +60,9 @@ PROVIDERS = {
     "5": ("Başka (OpenAI uyumlu adres)", "", True),
 }
 COMMAND_NAMES = (
-    "/arastir", "/plan", "/init", "/model", "/setup", "/test", "/diff", "/undo",
-    "/compact", "/context", "/ctx", "/save", "/load", "/sessions", "/izin", "/clear", "/help", "/exit",
+    "/arastir", "/plan", "/hizlandir", "/turbo", "/bench", "/init", "/model", "/setup",
+    "/test", "/diff", "/undo", "/compact", "/context", "/ctx", "/save", "/load",
+    "/sessions", "/izin", "/clear", "/help", "/exit",
 )
 READ_ONLY_TOOLS = frozenset((
     "list_files", "read_file", "outline_file", "glob_files", "search",
@@ -83,8 +84,30 @@ _OUTLINE_RE = re.compile(
 )
 
 # ---------------- tembel (lazy) bağımlılıklar ----------------
-_CONSOLE = _HTTP_CLIENT = None
+_CONSOLE = _HTTP_CLIENT = _TURBO_PROC = None
 ptk_prompt = None  # testlerde kolay monkeypatch için
+
+
+def _stop_turbo():
+    global _TURBO_PROC
+    if _TURBO_PROC is not None:
+        from turbo import stop_engine
+        stop_engine(_TURBO_PROC)
+        _TURBO_PROC = None
+
+
+def _run_turbo_flow(current_cfg=None, lm_studio_url="http://localhost:1234/v1"):
+    global _TURBO_PROC
+    from turbo import interactive_turbo_flow
+    res = interactive_turbo_flow(_prompt, _console(), current_cfg=current_cfg, lm_studio_url=lm_studio_url)
+    if not res:
+        return None
+    _stop_turbo()
+    _TURBO_PROC = res.pop("_proc", None)
+    cfg = normalize_config(res)
+    if cfg:
+        save_config(cfg)
+    return cfg
 
 
 def _console():
@@ -237,6 +260,18 @@ def setup():
                             "model": pick_model_interactive(models), "test_cmd": ""})
     save_config(cfg)
     c.print(f"[green]✓[/] Ayar kaydedildi: {_escape(CONFIG)}")
+    if is_local_url(url) and choice in ("1", "2"):
+        ask = _prompt(
+            "\nModelini hızlandırmak için açık kaynak bir motor (ggml-org/llama.cpp veya LostRuins/koboldcpp) "
+            "kurup LM Studio ile aynı promptta kıyaslayayım mı? [e/H]: "
+        ).strip().lower()
+        if ask in ("e", "evet", "y", "yes"):
+            try:
+                turbo_cfg = _run_turbo_flow(current_cfg=cfg, lm_studio_url=url if choice == "1" else "http://localhost:1234/v1")
+                if turbo_cfg:
+                    return turbo_cfg
+            except Exception as e:
+                c.print(f"[yellow]Hızlandırma kurulumu tamamlanamadı:[/] {_escape(e)}")
     return cfg
 
 
@@ -1400,6 +1435,7 @@ LOGO = r""" _         _  __
 
 HELP = """/arastir <konu>   API'siz web araştırması (arama + paralel sayfa okuma)
 /plan <görev>     Salt okunur analiz ve adım adım plan modu
+/hizlandir        Yerel hızlandırıcı repo kur (llama.cpp/koboldcpp) & LM Studio kıyasla
 /init             Projeyi tarayıp KALFA.md kural dosyası oluştur
 /model [ad]       Aynı sunucuda hızlı model değiştir
 /setup            Sağlayıcı ve model ayarlarını yeniden kur
@@ -1511,6 +1547,8 @@ def main(argv=None):
     ws.always = bool(args.yes)
     messages = [system_prompt(ws.root)]
 
+    import atexit
+    atexit.register(_stop_turbo)
     if args.prompt:
         try:
             run_task(cfg, ws, messages, expand_at_files(" ".join(args.prompt), ws))
@@ -1566,6 +1604,14 @@ def main(argv=None):
         elif cmd == "/setup":
             if (nc := setup()):
                 cfg, messages, ws.web, ws.always, ws.todos = nc, [system_prompt(ws.root)], False, False, []
+        elif cmd in ("/hizlandir", "/turbo", "/bench"):
+            try:
+                lms_u = cfg["base_url"] if is_local_url(cfg["base_url"]) and "1234" in cfg["base_url"] else "http://localhost:1234/v1"
+                if (tc := _run_turbo_flow(current_cfg=cfg, lm_studio_url=lms_u)):
+                    cfg, messages, ws.web, ws.always, ws.todos = tc, [system_prompt(ws.root)], False, False, []
+                    c.print(f"[green]✓[/] Aktif motor: {_escape(cfg['provider'])} — {_escape(cfg['model'])}")
+            except Exception as e:
+                c.print(f"[red]Hızlandırma hatası:[/] {_escape(e)}")
         elif cmd == "/model":
             if (m := arg.strip()):
                 cfg["model"] = m; save_config(cfg); c.print(f"[green]✓[/] Model: {_escape(m)}")
